@@ -318,7 +318,11 @@ void SceneObjectsTab::refreshObjects()
     return;
   }
   if (refreshing_) {
-    return;  // a query is already out; do not stack them
+    // A query is already out, but its reply may predate the mutation that asked
+    // for this one (a periodic poll can overlap a remove). Re-issue once it
+    // lands instead of dropping the request.
+    refresh_pending_ = true;
+    return;
   }
   refreshing_ = true;
   setButtonsEnabled();
@@ -387,9 +391,14 @@ void SceneObjectsTab::refreshObjects()
       }
       runOnGuiThread([this, names, scene_objects, success, message]() {
         refreshing_ = false;
+        const bool refresh_again = refresh_pending_;
+        refresh_pending_ = false;
         if (!success) {
           setStatus(message.isEmpty() ? tr("get_scene_objects failed") : message);
           setButtonsEnabled();
+          if (refresh_again) {
+            refreshObjects();
+          }
           return;
         }
         // Always replaced, never merged: the reply is the whole truth about
@@ -419,6 +428,9 @@ void SceneObjectsTab::refreshObjects()
             ? tr("scene has no added objects")
             : tr("%1 object(s) in the planning scene").arg(names.size()));
         setButtonsEnabled();
+        if (refresh_again) {
+          refreshObjects();
+        }
       });
     });
 }
@@ -518,6 +530,14 @@ void SceneObjectsTab::sendAddRequest(
   std::shared_ptr<curobov2_ros_interfaces::srv::AddObject::Request> request,
   const QString & name, bool updating)
 {
+  if (add_client_ == nullptr || !add_client_->service_is_ready()) {
+    // The client was checked before the remove half of an update; a server
+    // restart in between must not leave `busy_` set with no reply coming.
+    busy_ = false;
+    setStatus(tr("add_object service not available"));
+    setButtonsEnabled();
+    return;
+  }
   busy_ = true;
   setButtonsEnabled();
   add_client_->async_send_request(
@@ -571,13 +591,29 @@ void SceneObjectsTab::removeSelected()
     return;
   }
 
+  // One removal per selected row, all in flight together. `busy_` must stay
+  // set until the LAST reply lands: clearing it in the per-object callback left
+  // the buttons disabled forever once the first of several replies arrived (and
+  // a single-object removal never cleared it at all, because only the refresh
+  // that followed reset `refreshing_`). The list is refreshed once, after the
+  // final reply, so a reply from an earlier object cannot re-enable the buttons
+  // while another request is still mutating the scene.
+  struct RemoveProgress
+  {
+    int pending = 0;
+    QStringList removed;
+    QStringList failed;
+  };
+  auto progress = std::make_shared<RemoveProgress>();
+  progress->pending = static_cast<int>(targets.size());
+
   busy_ = true;
   setButtonsEnabled();
   for (const QString & name : targets) {
     auto request = std::make_shared<curobov2_ros_interfaces::srv::RemoveObject::Request>();
     request->name = name.toStdString();
     remove_client_->async_send_request(
-      request, [this, name](
+      request, [this, name, progress](
                  rclcpp::Client<curobov2_ros_interfaces::srv::RemoveObject>::SharedFuture
                    future) {
         bool success = false;
@@ -589,9 +625,24 @@ void SceneObjectsTab::removeSelected()
         } catch (const std::exception & e) {
           message = QString::fromStdString(e.what());
         }
-        runOnGuiThread([this, name, success, message]() {
-          setStatus(success ? tr("removed '%1'").arg(name)
-                            : tr("could not remove '%1': %2").arg(name, message));
+        runOnGuiThread([this, name, success, message, progress]() {
+          if (success) {
+            progress->removed << name;
+          } else {
+            progress->failed << tr("'%1': %2").arg(name, message);
+          }
+          if (--progress->pending > 0) {
+            return;  // another removal is still in flight
+          }
+          busy_ = false;
+          if (progress->failed.isEmpty()) {
+            setStatus(progress->removed.size() == 1
+              ? tr("removed '%1'").arg(progress->removed.front())
+              : tr("removed %1 objects").arg(progress->removed.size()));
+          } else {
+            setStatus(tr("could not remove %1")
+              .arg(progress->failed.join(QStringLiteral("; "))));
+          }
           refreshObjects();
         });
       });

@@ -17,8 +17,20 @@ LaserStrategy::LaserStrategy(
   const std::string & frame_id, const std::optional<std::vector<double>> & extrinsics)
 : node_(node), name_(laser_name), topic_(topic), frame_id_(frame_id)
 {
-  base_frame_ = node_->has_parameter("base_link") ?
-    node_->get_parameter("base_link").as_string() : "base_0";
+  // `lidar_integrate` consumes the sensor pose in the frame the mapper grid is
+  // expressed in. On a mobile robot that is `mapper_frame` (the moving
+  // chassis), NOT the planner base (`base_link` = odom): using odom here
+  // shifted every lidar return by the live base pose. Fall back to base_link
+  // only when the node does not expose mapper_frame.
+  if (node_->has_parameter("mapper_frame")) {
+    base_frame_ = node_->get_parameter("mapper_frame").as_string();
+  }
+  if (base_frame_.empty() && node_->has_parameter("base_link")) {
+    base_frame_ = node_->get_parameter("base_link").as_string();
+  }
+  if (base_frame_.empty()) {
+    base_frame_ = "base_link";
+  }
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_, node_, false);
   static_pose_ = parse_extrinsics(extrinsics);

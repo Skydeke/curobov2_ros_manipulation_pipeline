@@ -436,6 +436,50 @@ IkOutcome PyBridge::ik_multi(
   }
 }
 
+IkOutcome PyBridge::ik_seeded(
+  RobotHandle handle, const TensorF32 & poses, const std::string & tool_frame,
+  const TensorF32 & seed)
+{
+  py::gil_scoped_acquire gil;
+  try {
+    py::object result = bridge_module().attr("ik")(
+      handle, tensor_to_array(poses), tool_frame, tensor_to_array(seed));
+    IkOutcome outcome;
+    outcome.success = result.attr("__getitem__")("success").cast<bool>();
+    outcome.positions = array_to_tensor(result.attr("__getitem__")("positions"));
+    for (auto v : result.attr("__getitem__")("valid").cast<std::vector<int>>()) {
+      outcome.valid.push_back(static_cast<std::uint8_t>(v != 0));
+    }
+    outcome.joint_names =
+      result.attr("__getitem__")("joint_names").cast<std::vector<std::string>>();
+    return outcome;
+  } catch (const py::error_already_set & e) {
+    throw BridgeError("programming", e.what());
+  }
+}
+
+IkOutcome PyBridge::ik_multi_seeded(
+  RobotHandle handle, const TensorF32 & poses,
+  const std::vector<std::string> & tool_frames, const TensorF32 & seed)
+{
+  py::gil_scoped_acquire gil;
+  try {
+    py::object result = bridge_module().attr("ik_multi")(
+      handle, tensor_to_array(poses), py::cast(tool_frames), tensor_to_array(seed));
+    IkOutcome outcome;
+    outcome.success = result.attr("__getitem__")("success").cast<bool>();
+    outcome.positions = array_to_tensor(result.attr("__getitem__")("positions"));
+    for (auto v : result.attr("__getitem__")("valid").cast<std::vector<int>>()) {
+      outcome.valid.push_back(static_cast<std::uint8_t>(v != 0));
+    }
+    outcome.joint_names =
+      result.attr("__getitem__")("joint_names").cast<std::vector<std::string>>();
+    return outcome;
+  } catch (const py::error_already_set & e) {
+    throw BridgeError("programming", e.what());
+  }
+}
+
 // PORT: config_wrapper_ik.ConfigWrapperIK.build
 void PyBridge::ik_config(
   RobotHandle handle, int batch_size, int num_seeds, bool self_collision_check,

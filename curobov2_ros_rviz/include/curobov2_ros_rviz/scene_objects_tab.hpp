@@ -178,6 +178,11 @@ private:
   /// signature because it is drawn on the row, so a detach has to rebuild it.
   QStringList known_;
   bool refreshing_ = false;
+  /// Set when a refresh is requested while one is already in flight. The
+  /// in-flight reply may predate the mutation that asked for the new refresh
+  /// (e.g. a periodic 2 s poll overlapping a remove), so the request must not
+  /// be dropped; it is re-issued as soon as the current reply lands.
+  bool refresh_pending_ = false;
   /// Every object the last successful `get_scene_objects` reply described, keyed
   /// by name. Replaced wholesale on every reply — never merged into, never
   /// pruned by hand — so it cannot describe an object the server no longer has.

@@ -630,6 +630,10 @@ void UnifiedPlannerNode::setup() {
   // share lane_kin, so FK and IK never issue kinematics kernels concurrently.
   fk_services_->set_lane(lane_kin_.get());
   ik_services_->set_lane(lane_kin_.get());
+  // The planar base is part of the IK cspace. Seed every IK solve from the
+  // measured pose so the solver cannot move the base to satisfy a Cartesian
+  // goal (an IK preview must keep the robot where it is).
+  ik_services_->set_current_pose_provider([this]() { return current_pose(); });
   collision_distance_ = std::make_unique<CollisionDistance>(
       this, bridge_, handle_, [this]() { return current_pose(); });
   attachment_services_ = std::make_unique<AttachmentServices>(

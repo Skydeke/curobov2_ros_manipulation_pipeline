@@ -228,10 +228,19 @@ void CuroboPlanningDisplay::overlayPassiveJoints(
   const std::size_t n =
     std::min(joint_state.name.size(), joint_state.position.size());
   for (std::size_t i = 0; i < n; ++i) {
-    if (active.find(joint_state.name[i]) != active.end()) {
+    const std::string & name = joint_state.name[i];
+    if (active.find(name) != active.end()) {
       continue;  // active chain: keep the IK solution
     }
-    auto it = current.find(joint_state.name[i]);
+    // A cspace joint that is not a joint of the loaded URDF is a planner-only
+    // DOF (Marvin's scalar base: base_x/base_y/base_yaw live below the arm
+    // model's root). It is NOT a passive joint, so keep the IK solution's
+    // value; restoring the measured value here pinned the base and left the
+    // end effector off the goal whenever the IK moved the base.
+    if (urdf_model_ && urdf_model_->joints_.find(name) == urdf_model_->joints_.end()) {
+      continue;
+    }
+    auto it = current.find(name);
     if (it != current.end()) {
       joint_state.position[i] = it->second;
     }

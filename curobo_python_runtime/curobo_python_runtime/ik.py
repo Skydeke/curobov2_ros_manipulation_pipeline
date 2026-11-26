@@ -79,11 +79,11 @@ def ik_config(handle: int, batch_size: int, num_seeds: int,
     # rebuild (batch-size or param change) does not leave the solver sceneless.
     if self_collision_check:
         world_push(handle)
-def ik(handle: int, poses, tool_frame: str = ""):
+def ik(handle: int, poses, tool_frame: str = "", seed=None):
     """Solve [N,7] tool poses (PORT: ik_services._solve / _solve_locked)."""
     import numpy as np
     import torch
-    from curobo.types import Pose, GoalToolPose
+    from curobo.types import JointState, Pose, GoalToolPose
     from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
 
     entry = _REGISTRY[handle]
@@ -125,8 +125,28 @@ def ik(handle: int, poses, tool_frame: str = ""):
 
     goal = GoalToolPose.from_poses(
         pose_dict, ordered_tool_frames=list(solver.kinematics.tool_frames))
+    # Seed from the measured state when the caller supplied one. A planar/mobile
+    # base is part of the cspace; unseeded, the optimizer starts at the model
+    # default (base at 0) and is free to move the base to reach the target.
+    current_state = None
+    seed_config = None
+    if seed is not None:
+        seed_np = np.asarray(seed, dtype=np.float32)
+        if seed_np.ndim == 1:
+            seed_np = seed_np.reshape(1, -1)
+        q = torch.tensor(seed_np, dtype=torch.float32, device=device)
+        batch = int(goal.batch_size)
+        if q.shape[0] < batch:
+            q = q[0:1].repeat(batch, 1)
+        current_state = JointState.from_position(
+            q, joint_names=solver.kinematics.joint_names)
+        seed_config = q.unsqueeze(1).repeat(1, solver.config.num_seeds, 1)
     try:
-        result = solver.solve_pose(goal_tool_poses=goal)
+        result = solver.solve_pose(
+            goal_tool_poses=goal,
+            current_state=current_state,
+            seed_config=seed_config,
+        )
     finally:
         if passive_frames:
             solver.update_tool_pose_criteria(
@@ -142,7 +162,7 @@ def ik(handle: int, poses, tool_frame: str = ""):
     }
 
 
-def ik_multi(handle: int, poses, tool_frames):
+def ik_multi(handle: int, poses, tool_frames, seed=None):
     """Solve one pose per named tool frame in a SINGLE IK solve.
 
     This is the multi-tool counterpart of :func:`ik`: every listed frame is an
@@ -152,7 +172,7 @@ def ik_multi(handle: int, poses, tool_frames):
     """
     import numpy as np
     import torch
-    from curobo.types import Pose, GoalToolPose
+    from curobo.types import JointState, Pose, GoalToolPose
     from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
 
     entry = _REGISTRY[handle]
@@ -198,8 +218,28 @@ def ik_multi(handle: int, poses, tool_frames):
 
     goal = GoalToolPose.from_poses(
         pose_dict, ordered_tool_frames=list(solver.kinematics.tool_frames))
+    # Seed from the measured state when the caller supplied one. A planar/mobile
+    # base is part of the cspace; unseeded, the optimizer starts at the model
+    # default (base at 0) and is free to move the base to reach the target.
+    current_state = None
+    seed_config = None
+    if seed is not None:
+        seed_np = np.asarray(seed, dtype=np.float32)
+        if seed_np.ndim == 1:
+            seed_np = seed_np.reshape(1, -1)
+        q = torch.tensor(seed_np, dtype=torch.float32, device=device)
+        batch = int(goal.batch_size)
+        if q.shape[0] < batch:
+            q = q[0:1].repeat(batch, 1)
+        current_state = JointState.from_position(
+            q, joint_names=solver.kinematics.joint_names)
+        seed_config = q.unsqueeze(1).repeat(1, solver.config.num_seeds, 1)
     try:
-        result = solver.solve_pose(goal_tool_poses=goal)
+        result = solver.solve_pose(
+            goal_tool_poses=goal,
+            current_state=current_state,
+            seed_config=seed_config,
+        )
     finally:
         if passive_frames:
             solver.update_tool_pose_criteria(

@@ -467,6 +467,27 @@ public:
   {
     return ik(handle, poses, tool_frames.empty() ? "" : tool_frames.front());
   }
+  // Seeded IK. `seed` is [N, dof] in cspace order and is the measured state the
+  // caller wants the solve to stay near. A robot whose cspace includes a
+  // floating/planar base needs this: without a seed the IK optimizer starts
+  // from the model default and is free to teleport the base to reach the
+  // target, which is never what an interactive goal preview means. Backends
+  // that cannot seed simply ignore it (the default forwards to the unseeded
+  // solve).
+  virtual IkOutcome ik_seeded(
+    RobotHandle handle, const TensorF32 & poses,
+    const std::string & tool_frame, const TensorF32 & seed)
+  {
+    (void)seed;
+    return ik(handle, poses, tool_frame);
+  }
+  virtual IkOutcome ik_multi_seeded(
+    RobotHandle handle, const TensorF32 & poses,
+    const std::vector<std::string> & tool_frames, const TensorF32 & seed)
+  {
+    (void)seed;
+    return ik_multi(handle, poses, tool_frames);
+  }
   // PORT: config_wrapper_ik.ConfigWrapperIK.build (solver lifecycle).
   // `self_collision_check` drives BOTH self-collision and scene collision (the
   // old Python's single `ik_collision_check` flag; false = pure-kinematics IK

@@ -53,6 +53,13 @@ public:
   curobo_runtime::IkOutcome ik_multi(
     curobo_runtime::RobotHandle handle, const curobo_runtime::TensorF32 & poses,
     const std::vector<std::string> & tool_frames) override;
+  curobo_runtime::IkOutcome ik_seeded(
+    curobo_runtime::RobotHandle handle, const curobo_runtime::TensorF32 & poses,
+    const std::string & tool_frame, const curobo_runtime::TensorF32 & seed) override;
+  curobo_runtime::IkOutcome ik_multi_seeded(
+    curobo_runtime::RobotHandle handle, const curobo_runtime::TensorF32 & poses,
+    const std::vector<std::string> & tool_frames,
+    const curobo_runtime::TensorF32 & seed) override;
   void ik_config(
     curobo_runtime::RobotHandle handle, int batch_size, int num_seeds,
     bool self_collision_check, bool use_lm_seed, bool use_cuda_graph) override;

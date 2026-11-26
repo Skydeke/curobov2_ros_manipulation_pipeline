@@ -368,12 +368,33 @@ bool CuroboPlanningDisplay::requestFk(
     return false;
   }
 
+  // Seed the server FK with the live joints the trajectory does not name, the
+  // same way the client-side FK is seeded below. A producer may publish only
+  // the arm joints (e.g. a controller-split preview); without the seed the
+  // server would evaluate the passive base/jaw joints at 0 and the client and
+  // server tool poses would disagree, which dragged the ghost's base to the
+  // origin and left the end effector off the target.
+  std::map<std::string, double> seed = currentJointPositions();
+  {
+    std::lock_guard<std::mutex> lock(joint_state_mutex_);
+    for (const auto & entry : last_planned_joints_) {
+      seed[entry.first] = entry.second;
+    }
+  }
   auto request = std::make_shared<curobov2_ros_interfaces::srv::FkBatch::Request>();
   request->joint_states.reserve(msg->points.size());
   for (const auto & point : msg->points) {
     sensor_msgs::msg::JointState state;
     state.name = msg->joint_names;
     state.position = point.positions;
+    for (const auto & entry : seed) {
+      if (std::find(state.name.begin(), state.name.end(), entry.first) ==
+        state.name.end())
+      {
+        state.name.push_back(entry.first);
+        state.position.push_back(entry.second);
+      }
+    }
     request->joint_states.push_back(std::move(state));
   }
   if (urdf_model_) {
@@ -550,17 +571,43 @@ void CuroboPlanningDisplay::mergeClientFk(
 
   std::map<std::string, Eigen::Isometry3d> all;
   if (!fk_engine_.computeFK(expanded, all) || all.empty()) {
+    RVIZ_COMMON_LOG_WARNING(
+      "[curobo display] mergeClientFk: client FK produced no links; "
+      "the ghost cannot be placed.");
     return;
   }
 
   // CuroboFK works in the URDF root frame; fk_batch poses are in the planner's
-  // base_link. Convert the client result into base before merging.
+  // base_link. Anchor the client model to the server's pose of a link both
+  // sides know (the configured tool frame). This is per waypoint, so it also
+  // carries the planned base motion. Anchoring is preferred over converting
+  // via the base link because a URDF can describe the robot without the
+  // planner's base joints: Marvin's physical model is rooted at base_footprint
+  // (no odom, and for a joint-space-only trajectory the base would sit at 0),
+  // while the planner plans in odom with the movable scalar base.
   const std::string base = fk_base_link_.empty() ? robot_root_frame_ : fk_base_link_;
-  const auto base_it = all.find(base);
-  if (base_it == all.end()) {
-    return;
+  Eigen::Isometry3d world_to_base = Eigen::Isometry3d::Identity();
+  bool anchored = false;
+  for (const auto & entry : transforms) {
+    const auto client_it = all.find(entry.first);
+    if (client_it == all.end()) {
+      continue;
+    }
+    world_to_base = entry.second * client_it->second.inverse();
+    anchored = true;
+    break;
   }
-  const Eigen::Isometry3d world_to_base = base_it->second.inverse();
+  if (!anchored) {
+    const auto base_it = all.find(base);
+    if (base_it == all.end()) {
+      RVIZ_COMMON_LOG_WARNING(
+        "[curobo display] mergeClientFk: no common link with the server and "
+        "planner base '" + base + "' is not in the loaded URDF (server links " +
+        std::to_string(transforms.size()) + ").");
+      return;
+    }
+    world_to_base = base_it->second.inverse();
+  }
   for (auto & entry : all) {
     entry.second = world_to_base * entry.second;
   }

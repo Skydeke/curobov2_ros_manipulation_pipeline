@@ -258,7 +258,34 @@ bool IKServices::solve(
     // barrier here: blocking on the lane while holding a read hold deadlocks
     // against a capture (writer) that is waiting for readers to drain.
     const auto pose_tensor = poses_to_tensor(poses);
+    // Seed every solve from the measured cspace. The planar base is part of
+    // Marvin's IK cspace; without this the solver starts from the model
+    // default (base at 0) and is free to move the base to reach the goal, so an
+    // interactive goal preview lands on a robot pose the real base can never
+    // take. The seed is one row per IK problem; a multi-tool goal is ONE
+    // problem, so it gets exactly one row.
+    curobo_runtime::TensorF32 seed;
+    if (current_pose_provider_) {
+      const auto q = current_pose_provider_();
+      if (!q.empty()) {
+        const std::int64_t rows = tool_frames.empty() ?
+          static_cast<std::int64_t>(poses.size()) : 1;
+        seed.shape = {rows, static_cast<std::int64_t>(q.size())};
+        seed.data.reserve(static_cast<std::size_t>(rows) * q.size());
+        for (std::int64_t row = 0; row < rows; ++row) {
+          seed.data.insert(seed.data.end(), q.begin(), q.end());
+        }
+      }
+    }
+    const bool have_seed = !seed.data.empty() &&
+      seed.shape.size() == 2 &&
+      seed.data.size() == static_cast<std::size_t>(seed.shape[0] * seed.shape[1]);
     const auto run_ik = [&]() {
+        if (have_seed) {
+          return tool_frames.empty() ?
+                 bridge_->ik_seeded(handle_, pose_tensor, tool_frame, seed) :
+                 bridge_->ik_multi_seeded(handle_, pose_tensor, tool_frames, seed);
+        }
         return tool_frames.empty() ?
                bridge_->ik(handle_, pose_tensor, tool_frame) :
                bridge_->ik_multi(handle_, pose_tensor, tool_frames);

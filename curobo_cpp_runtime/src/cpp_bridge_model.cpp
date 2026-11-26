@@ -117,6 +117,40 @@ curobo_runtime::IkOutcome CppBridge::ik_multi(
   return impl_->solve_ik(full, {}, nullptr, 1, "ik_multi");
 }
 
+curobo_runtime::IkOutcome CppBridge::ik_seeded(
+  curobo_runtime::RobotHandle, const curobo_runtime::TensorF32 & poses,
+  const std::string & tool_frame, const curobo_runtime::TensorF32 & seed)
+{
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (!impl_->native_scene_valid) {
+    impl_->require_python("ik_seeded");
+    return impl_->python->ik(impl_->python_handle, poses, tool_frame);
+  }
+  const std::string active = tool_frame.empty() ? impl_->tool_frames.front() : tool_frame;
+  const auto full = impl_->fill_native_ik_goals(poses, {active}, true);
+  std::vector<float> seed_vec(seed.data.begin(), seed.data.end());
+  return impl_->solve_ik(
+    full, {}, seed_vec.empty() ? nullptr : &seed_vec, 1, "ik_seeded");
+}
+
+curobo_runtime::IkOutcome CppBridge::ik_multi_seeded(
+  curobo_runtime::RobotHandle, const curobo_runtime::TensorF32 & poses,
+  const std::vector<std::string> & tool_frames, const curobo_runtime::TensorF32 & seed)
+{
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (!impl_->native_scene_valid) {
+    impl_->require_python("ik_multi_seeded");
+    return impl_->python->ik_multi(impl_->python_handle, poses, tool_frames);
+  }
+  if (tool_frames.empty()) {
+    fail("ik_multi_seeded", "no tool frames were provided");
+  }
+  const auto full = impl_->fill_native_ik_goals(poses, tool_frames, false);
+  std::vector<float> seed_vec(seed.data.begin(), seed.data.end());
+  return impl_->solve_ik(
+    full, {}, seed_vec.empty() ? nullptr : &seed_vec, 1, "ik_multi_seeded");
+}
+
 void CppBridge::ik_config(
   curobo_runtime::RobotHandle, int batch_size, int num_seeds,
   bool self_collision_check, bool use_lm_seed, bool use_cuda_graph)

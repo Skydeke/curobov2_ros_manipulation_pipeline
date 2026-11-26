@@ -10,9 +10,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
@@ -39,6 +41,15 @@ public:
   // sharing the lane) run on its single worker thread, which is what serialises
   // them against each other; with no lane they run inline.
   void set_lane(curobo_runtime::GpuLane * lane) {lane_ = lane;}
+
+  // The measured cspace, used to seed every solve. A robot whose cspace
+  // includes the planar/mobile base must solve from the measured base: the IK
+  // optimizer otherwise starts at the model default and is free to move the
+  // base to reach an interactive goal, which is not what a goal preview means.
+  void set_current_pose_provider(std::function<std::vector<float>()> provider)
+  {
+    current_pose_provider_ = std::move(provider);
+  }
 
   // PORT: ik_services.IKServices.warmup
   std::string warmup(int batch_size, int num_seeds = -1);
@@ -103,6 +114,7 @@ private:
   // tests); production nodes always declare it.
   int num_ik_seeds_;
   curobo_runtime::GpuLane * lane_ = nullptr;
+  std::function<std::vector<float>()> current_pose_provider_;
   bool ready_ = false;
   int ik_batch_size_ = 0;
   int ik_num_seeds_ = 0;

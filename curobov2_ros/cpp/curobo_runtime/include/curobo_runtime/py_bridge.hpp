@@ -48,6 +48,12 @@ public:
   IkOutcome ik_multi(
     RobotHandle handle, const TensorF32 & poses,
     const std::vector<std::string> & tool_frames) override;
+  IkOutcome ik_seeded(
+    RobotHandle handle, const TensorF32 & poses, const std::string & tool_frame,
+    const TensorF32 & seed) override;
+  IkOutcome ik_multi_seeded(
+    RobotHandle handle, const TensorF32 & poses,
+    const std::vector<std::string> & tool_frames, const TensorF32 & seed) override;
   void ik_config(
     RobotHandle handle, int batch_size, int num_seeds, bool self_collision_check,
     bool use_lm_seed, bool use_cuda_graph) override;
