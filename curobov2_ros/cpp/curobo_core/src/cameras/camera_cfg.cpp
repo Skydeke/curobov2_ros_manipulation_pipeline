@@ -30,11 +30,14 @@ std::string masked_depth_topic(const std::string & depth_topic)
 // The frame the depth is integrated in and the frame the Mapper's grid box is
 // expressed in: `mapper_frame`, defaulting to the configured robot base
 // (`base_link`). Depth and the grid box must share ONE frame, and the grid is a
-// fixed volume allocated once, so `mapper_grid_center` is frame-relative. For a
-// fixed-base robot the mapper frame IS the planning base. A mobile manipulator
-// whose cspace root is odom sets `mapper_frame` to the moving chassis instead:
-// the box then rides the robot, and the node places the ESDF in the planner
-// base on every refresh (IBridge::set_esdf_pose).
+// fixed volume allocated once, so `mapper_grid_center` is frame-relative. A
+// mobile manipulator whose cspace root is odom integrates there and uses an
+// episode-fixed anchor: the box is centred once and stored voxels stay
+// world-fixed while the base moves inside it. `mapper_anchor_mode="follow"`
+// (navigation only, opt-in) translates the stored TSDF blocks by whole blocks
+// so old voxels keep their world position as the box tracks the chassis.
+// Integrating in the moving chassis instead makes the ESDF pose follow the
+// base, which drags earlier voxels along - only use that when stationary.
 std::string integration_frame(rclcpp::Node * node)
 {
   if (node != nullptr && node->has_parameter("mapper_frame")) {

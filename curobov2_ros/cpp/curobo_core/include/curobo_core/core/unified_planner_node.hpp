@@ -174,8 +174,25 @@ private:
   int mapper_image_w_ = 0;
   int mapper_image_h_ = 0;
   double mapper_decay_ = 1.0;
+  //: World-fixed mapper box (mapper_frame == planner base). In the default
+  //: "fixed" mode `mapper_grid_center` is the episode anchor: it is placed
+  //: once and stored voxels are never translated while the base moves inside
+  //: the box. In "follow" mode (navigation, opt-in) the centre tracks the
+  //: robot's (x, y) in `mapper_anchor_frame` in whole TSDF-block steps so the
+  //: box follows the chassis while stored voxels keep their world positions.
+  //: Empty disables following.
+  std::string mapper_anchor_frame_;
+  bool mapper_center_anchored_ = false;
+  double mapper_anchor_offset_x_ = 0.0;
+  double mapper_anchor_offset_y_ = 0.0;
+  //: The centre written by the last follow step. A different value means the
+  //: user set the workspace explicitly; that placement becomes the new
+  //: chassis-relative offset to follow.
+  std::vector<double> mapper_anchored_center_;
   // Rebuild the Mapper (TSDF/ESDF) from the current mapper_* parameters.
   void configure_mapper_from_params();
+  // Keep the axis-aligned world-fixed box around (x, y) in `base_link_`.
+  void anchor_mapper_box(double x, double y);
   // The frame depth is integrated in: always the configured robot base.
   std::string integration_frame();
   std::unique_ptr<CameraSystemManager> camera_system_manager_;

@@ -41,6 +41,30 @@ def _mapper(entry):
 
         cfg = entry.get("mapper_cfg") or dict(MAPPER_DEFAULTS)
         entry["mapper_cfg"] = cfg
+        # Decay is applied by the integrator once PER INTEGRATE. Converting a
+        # wall-clock half-life with a nominal "total frame rate" only works if
+        # the mapper really integrates at that rate: cameras are throttled, the
+        # laser batch waits for every scanner, and a busy perception lane drops
+        # frames. So when a half-life is configured, leave the mapper's built-in
+        # factor inert (1.0) and let _apply_time_decay set the per-integrate
+        # factor from ELAPSED TIME instead.
+        half_life_s = float(cfg.get("decay_half_life_s", 0.0) or 0.0)
+        entry["decay_half_life_s"] = half_life_s
+        decay_factor = 1.0 if half_life_s > 0.0 else cfg["decay_factor"]
+        # The mapper must be told how many lidar sensors arrive per observation
+        # (the laser context batches every configured scan into ONE range
+        # image). Without this the integrator's `lidar_num_sensors` stays 0 and
+        # `integrate(LidarObservation)` rejects the batch with
+        # "Expected lidar_num_sensors=0, got range_image batch dim N" - i.e.
+        # laser returns never reach the ESDF at all.
+        lidar_sensors = int(cfg.get("lidar_num_sensors", 0) or 0)
+        lidar_kwargs = {}
+        if lidar_sensors > 0:
+            lidar_kwargs = {
+                "lidar_num_sensors": lidar_sensors,
+                "lidar_image_height": int(cfg.get("lidar_image_height") or 1),
+                "lidar_image_width": int(cfg.get("lidar_image_width") or 720),
+            }
         mapper = Mapper(MapperCfg(
             extent_meters_xyz=tuple(cfg["extent_xyz"]),
             extent_esdf_meters_xyz=tuple(cfg["extent_xyz"]),
@@ -56,11 +80,45 @@ def _mapper(entry):
             block_size=cfg["block_size"],
             seeding_method=cfg["seeding_method"],
             max_support_pixels_per_block_camera=cfg["max_support_pixels_per_block_camera"],
-            decay_factor=cfg["decay_factor"],
+            decay_factor=decay_factor,
             num_cameras=1,
+            **lidar_kwargs,
         ))
         entry["mapper"] = mapper
     return mapper
+
+
+def _apply_time_decay(entry) -> None:
+    """Set the mapper's per-integrate weight decay from elapsed wall time.
+
+    The integrator multiplies every voxel's weight by `config.time_decay` once
+    per integrate. Deriving that factor from a NOMINAL total frame rate (cameras
+    10 Hz + lasers 40 Hz) is wrong in practice: cameras are throttled, the laser
+    batch waits for all scanners and drops when the perception lane is busy. The
+    configured `decay_half_life_s` is therefore converted with the actual time
+    since the previous integrate, which gives the intended wall-clock half-life
+    at any frame rate.
+    """
+    import time
+
+    half_life = float(entry.get("decay_half_life_s", 0.0) or 0.0)
+    if half_life <= 0.0:
+        return
+    integrator = getattr(_mapper(entry), "integrator", None)
+    config = getattr(integrator, "config", None)
+    if config is None:
+        return
+    now = time.monotonic()
+    last = entry.get("_decay_last_wall")
+    entry["_decay_last_wall"] = now
+    if last is None:
+        # First frame: nothing to decay yet.
+        config.time_decay = 1.0
+        return
+    # Cap a long stall (paused sim, planner blocked) so one integrate cannot
+    # wipe the map; two half-lives is already ~25 % weight.
+    dt = min(max(0.0, now - last), 2.0 * half_life)
+    config.time_decay = 0.5 ** (dt / half_life)
 def _inspect_esdf(entry, vg) -> bool:
     """PORT: obstacle_manager._inspect_esdf - reject a DEFINITELY corrupt ESDF
     (non-finite values, or a voxel count beyond the configured grid) before it
@@ -211,12 +269,30 @@ def warmup_mapper(handle: int, iterations: int = 2) -> None:
         try:
             depth_integrate(handle, depth, intr, cam)
         except Exception as exc:
-            # Keep the failure loud but do not block startup: the mapper will
-            # simply load the module on its first real frame.
-            print(
-                f"[curobo_python_runtime] mapper wakeup integrate failed ({exc!r}); the "
-                f"mapper's Warp modules will still load lazily", flush=True)
-            return
+            raise RuntimeError(
+                f"mapper depth warmup failed ({exc!r}); refusing to build an image "
+                "that would compile the mapper kernels on the fly") from exc
+    # The lidar path has its own Warp modules (range-image projection +
+    # integrate). Warming only depth left them to load lazily on the FIRST laser
+    # batch, which runs on the perception lane and can coincide with a plan's
+    # CUDA-graph capture - the same "misaligned address" context poison the
+    # depth wakeup exists to avoid. A synthetic planar scan loads them now.
+    # The batch must be EXACTLY `lidar_num_sensors`: the integrator rejects any
+    # other leading dimension ("Expected lidar_num_sensors=N, got batch dim M").
+    n = max(1, int(cfg.get("lidar_num_sensors", 1) or 1))
+    lidar_h = int(cfg.get("lidar_image_height") or 1)
+    lidar_w = int(cfg.get("lidar_image_width") or 720)
+    range_image = np.full((n, lidar_h, lidar_w), 2.0, dtype="float32")
+    poses = np.tile(
+        np.array([[0.3, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0]], dtype="float32"), (n, 1))
+    valid = np.tile(np.array([[0.1, 10.0]], dtype="float32"), (n, 1))
+    elevation = np.tile(np.array([[0.0, 0.0]], dtype="float32"), (n, 1))
+    try:
+        lidar_integrate(handle, range_image, poses, valid, elevation)
+    except Exception as exc:
+        raise RuntimeError(
+            f"mapper lidar warmup failed ({exc!r}); refusing to build an image "
+            "that would compile the laser kernels on the fly") from exc
     try:
         clear_voxel_map(handle)
         esdf_refresh(handle)
@@ -224,4 +300,4 @@ def warmup_mapper(handle: int, iterations: int = 2) -> None:
         pass
 
 from .runtime import _REGISTRY
-from .voxel import depth_integrate
+from .voxel import depth_integrate, lidar_integrate

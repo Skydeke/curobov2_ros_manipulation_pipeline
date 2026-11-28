@@ -10,6 +10,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <sstream>
@@ -45,6 +46,9 @@ struct BackendSettings
   bool filter_collisions = false;
   double collision_threshold = 0.02;
   std::string gripper_colmesh;
+  // 0 = auto-size the collision-filter chunk from the scene point count.
+  int collision_batch_size = 0;
+  int collision_samples = 1000;
   int min_free_mb = 0;
 };
 
@@ -52,6 +56,18 @@ struct RawGrasps
 {
   std::vector<std::array<double, 16>> poses;
   std::vector<double> scores;
+};
+
+// Geometry of the gripper the model actually conditioned on. Querying the
+// loaded asset avoids a second, silently divergent copy of the sweep volume in
+// the robot YAML (the "hand closes outside the object" class of bug).
+struct GripperGeometry
+{
+  std::array<double, 3> extents_open{0.08, 0.02, 0.06};
+  std::array<double, 3> offset_open{0.0, 0.0, 0.05};
+  std::array<double, 3> extents_mid{0.04, 0.02, 0.06};
+  std::array<double, 3> offset_mid{0.0, 0.0, 0.05};
+  double fingertip_depth{0.0};
 };
 
 #if defined(__GNUC__)
@@ -115,13 +131,18 @@ public:
 
       py::dict env = py::module_::import("os").attr("environ");
       env[py::str("GRASPGENX_CHECKPOINT_DIR")] = py::str(settings.checkpoint_dir);
-      env[py::str("GRASPGENX_GRIPPER_CFG_DIR")] = py::str(
-        settings.gripper_assets_dir.empty() ? "/opt/graspgenx" :
-        settings.gripper_assets_dir);
+      // Do NOT override GRASPGENX_GRIPPER_CFG_DIR with `gripper_assets_dir`:
+      // that variable is the checkout ROOT (containing
+      // gripper_descriptions/assets/x_grippers), while `gripper_assets_dir` is
+      // the assets dir passed to GraspGenXSampler. Setting it to the assets
+      // path made resolve_gripper_info look in
+      // <assets>/gripper_descriptions/assets/x_grippers and reject every named
+      // gripper. The container/robot environment may set the variable itself.
 
       py::object load_model_cfg =
         py::module_::import("graspgenx.utils.checkpoint_io").attr("load_model_cfg");
-      py::object grasp_server = py::module_::import("graspgenx.grasp_server");      py::object sampler_class = grasp_server.attr("GraspGenXSampler");
+      py::object grasp_server = py::module_::import("graspgenx.grasp_server");
+      py::object sampler_class = grasp_server.attr("GraspGenXSampler");
       py::object load_model = grasp_server.attr("load_grasp_gen_model");
       py::object run_planner =
         py::module_::import("graspgenx.samplers").attr("run_planner_on_object");
@@ -233,55 +254,74 @@ public:
       const float * score_data = static_cast<const float *>(score_info.ptr);
 
       std::vector<bool> keep(count, true);
-      if (settings.filter_collisions) {
-        py::array_t<float> scene_array = to_numpy(
-          settings.gripper_colmesh.empty() ? std::vector<std::array<float, 3>>{} :
-          scene_points);
-        py::object mesh = py::none();
-        py::object surface_points = py::none();
-
-        if (!settings.gripper_colmesh.empty() && !scene_points.empty()) {
-          try {
-            py::object path = py::module_::import("pathlib").attr("Path")(
-              settings.gripper_colmesh);
-            const std::string suffix =
-              std::filesystem::path(settings.gripper_colmesh).extension().string();
-            if (suffix == ".npy") {
-              surface_points = py::module_::import("numpy").attr("load")(path);
-            } else {
-              mesh = py::module_::import("trimesh").attr("load")(
-                path, py::arg("force") = "mesh");
-            }
-          } catch (const py::error_already_set & exc) {
-            warning += std::string("failed to load gripper_colmesh, not filtering: ") +
-              exc.what() + "\n";
-            scene_array = to_numpy(std::vector<std::array<float, 3>>{});
-          }
-        }
-
+      if (settings.filter_collisions && count > 0) {
         if (!filter_colliding_) {
-          warning += "collision filter is unavailable; keeping all grasps\n";
+          if (!warned_collision_unavailable_) {
+            warning += "collision filter is unavailable; keeping all grasps\n";
+            warned_collision_unavailable_ = true;
+          }
+        } else if (scene_points.empty()) {
+          if (!warned_empty_scene_) {
+            warning +=
+              "collision filter has no scene points (no other object cloud, or "
+              "gripper_colmesh missing); keeping all grasps\n";
+            warned_empty_scene_ = true;
+          }
         } else {
-          try {
-            auto mask = py::array_t<
-              uint8_t, py::array::c_style | py::array::forcecast>::ensure(
-              filter_colliding_(
-                scene_array, grasps,
-                py::arg("gripper_collision_mesh") = mesh,
-                py::arg("gripper_surface_points") = surface_points,
-                py::arg("collision_threshold") = settings.collision_threshold));
-            if (!mask || mask.size() != static_cast<py::ssize_t>(count)) {
-              warning += "collision filter returned an unexpected mask; "
-                "keeping all grasps\n";
-            } else {
-              const uint8_t * mask_data = mask.data();
-              for (std::size_t i = 0; i < count; ++i) {
-                keep[i] = mask_data[i] != 0;
-              }
+          ensure_collision_geometry(settings, warning);
+          py::array_t<float> scene_array = to_numpy(scene_points);
+          if (!collision_mesh_ && !collision_surface_points_) {
+            if (!warned_collision_geometry_) {
+              warning +=
+                "gripper collision geometry could not be loaded; keeping all "
+                "grasps\n";
+              warned_collision_geometry_ = true;
             }
-          } catch (const py::error_already_set & exc) {
-            warning += std::string("collision filter failed, keeping all grasps: ") +
-              exc.what() + "\n";
+          } else {
+            py::object mesh = collision_mesh_ ? collision_mesh_ : py::none();
+            py::object surface =
+              collision_surface_points_ ? collision_surface_points_ : py::none();
+            // filter_colliding_grasps allocates (batch * samples * N) floats.
+            // The default batch 16 with 2000 samples and a 30k-point scene is
+            // ~3.8 GB and OOMs the shared 8 GB GPU. Keep the product under
+            // ~320 MB unless the caller pins a batch explicitly.
+            int batch = settings.collision_batch_size;
+            if (batch <= 0) {
+              const double budget = 8.0e7;  // floats -> 320 MB
+              double samples = static_cast<double>(
+                std::max(1, settings.collision_samples));
+              if (collision_surface_points_) {
+                samples = static_cast<double>(py::len(collision_surface_points_));
+              }
+              const double per_grasp =
+                static_cast<double>(scene_points.size()) * std::max(1.0, samples);
+              batch = static_cast<int>(
+                std::max(1.0, std::min(16.0, budget / per_grasp)));
+            }
+            try {
+              auto mask = py::array_t<
+                uint8_t, py::array::c_style | py::array::forcecast>::ensure(
+                filter_colliding_(
+                  scene_array, grasps,
+                  py::arg("gripper_collision_mesh") = mesh,
+                  py::arg("gripper_surface_points") = surface,
+                  py::arg("collision_threshold") = settings.collision_threshold,
+                  py::arg("num_collision_samples") =
+                  std::max(1, settings.collision_samples),
+                  py::arg("batch_size") = batch));
+              if (!mask || mask.size() != static_cast<py::ssize_t>(count)) {
+                warning += "collision filter returned an unexpected mask; "
+                  "keeping all grasps\n";
+              } else {
+                const uint8_t * mask_data = mask.data();
+                for (std::size_t i = 0; i < count; ++i) {
+                  keep[i] = mask_data[i] != 0;
+                }
+              }
+            } catch (const py::error_already_set & exc) {
+              warning += std::string("collision filter failed, keeping all grasps: ") +
+                exc.what() + "\n";
+            }
           }
         }
       }
@@ -302,6 +342,40 @@ public:
         out.poses.push_back(pose);
         out.scores.push_back(static_cast<double>(score_data[i]));
       }
+      return true;
+    } catch (const py::error_already_set & exc) {
+      error = exc.what();
+    } catch (const std::exception & exc) {
+      error = exc.what();
+    }
+    return false;
+  }
+
+  // Copy the sweep volume of the loaded gripper into `out`. Returns false with
+  // `error` set when the backend is not initialized or the asset does not
+  // expose the expected attributes; callers then fall back to their YAML.
+  bool gripper_geometry(GripperGeometry & out, std::string & error) const
+  {
+    if (Py_IsInitialized() == 0) {
+      error = "embedded Python is not initialized";
+      return false;
+    }
+    py::gil_scoped_acquire gil;
+    if (!initialized_) {
+      error = "GraspGenX backend has not been initialized";
+      return false;
+    }
+    try {
+      py::object info = sampler_.attr("get_gripper_info")();
+      const auto sweep = copy_vector(info.attr("sweep_volume"), 6);
+      const auto sweep_mid = copy_vector(info.attr("sweep_volume_mid"), 6);
+      for (std::size_t i = 0; i < 3; ++i) {
+        out.extents_open[i] = sweep[i];
+        out.offset_open[i] = sweep[i + 3];
+        out.extents_mid[i] = sweep_mid[i];
+        out.offset_mid[i] = sweep_mid[i + 3];
+      }
+      out.fingertip_depth = py::cast<double>(info.attr("depth"));
       return true;
     } catch (const py::error_already_set & exc) {
       error = exc.what();
@@ -333,6 +407,52 @@ public:
   }
 
 private:
+  static std::vector<double> copy_vector(const py::object & value, std::size_t expected)
+  {
+    auto array = py::array_t<
+      double, py::array::c_style | py::array::forcecast>::ensure(value);
+    if (!array || array.size() != static_cast<py::ssize_t>(expected)) {
+      throw std::runtime_error(
+        "expected a " + std::to_string(expected) + "-element gripper geometry");
+    }
+    const double * data = array.data();
+    return std::vector<double>(data, data + expected);
+  }
+
+  // Load the collision mesh/point set once. It used to be re-read from disk on
+  // every inference call, which dominated the service latency for a mesh that
+  // never changes.
+  void ensure_collision_geometry(const BackendSettings & settings, std::string & warning)
+  {
+    if (collision_geometry_ready_) {
+      return;
+    }
+    collision_geometry_ready_ = true;
+    if (settings.gripper_colmesh.empty()) {
+      return;
+    }
+    try {
+      py::object path = py::module_::import("pathlib").attr("Path")(
+        settings.gripper_colmesh);
+      const std::string suffix =
+        std::filesystem::path(settings.gripper_colmesh).extension().string();
+      if (suffix == ".npy") {
+        collision_surface_points_ = py::module_::import("numpy").attr("load")(path);
+      } else {
+        collision_mesh_ = py::module_::import("trimesh").attr("load")(
+          path, py::arg("force") = "mesh");
+      }
+    } catch (const py::error_already_set & exc) {
+      warning += std::string("failed to load gripper_colmesh: ") + exc.what() + "\n";
+      collision_mesh_ = py::object();
+      collision_surface_points_ = py::object();
+    } catch (const std::exception & exc) {
+      warning += std::string("failed to load gripper_colmesh: ") + exc.what() + "\n";
+      collision_mesh_ = py::object();
+      collision_surface_points_ = py::object();
+    }
+  }
+
   static py::array_t<float> to_numpy(const std::array<double, 3> & values)
   {
     py::array_t<float> array(3);
@@ -365,6 +485,12 @@ private:
     sampler_ = py::object();
     model_ = py::object();
     cfg_ = py::object();
+    collision_mesh_ = py::object();
+    collision_surface_points_ = py::object();
+    collision_geometry_ready_ = false;
+    warned_collision_unavailable_ = false;
+    warned_empty_scene_ = false;
+    warned_collision_geometry_ = false;
     initialized_ = false;
   }
 
@@ -382,6 +508,12 @@ private:
   py::object sampler_;
   py::object run_planner_;
   py::object filter_colliding_;
+  py::object collision_mesh_;
+  py::object collision_surface_points_;
+  bool collision_geometry_ready_ = false;
+  bool warned_collision_unavailable_ = false;
+  bool warned_empty_scene_ = false;
+  bool warned_collision_geometry_ = false;
   bool initialized_ = false;
 };
 #if defined(__GNUC__)

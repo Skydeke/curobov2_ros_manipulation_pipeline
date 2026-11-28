@@ -4,6 +4,7 @@
 #include "curobo_core/cameras/camera_robot_segmentation_strategy.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
 
@@ -58,6 +59,8 @@ RobotSegmentationCameraStrategy::RobotSegmentationCameraStrategy(
   publisher_ = node_->create_publisher<sensor_msgs::msg::Image>(output_topic_, 10);
   robot_pointcloud_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(
     leaf_topic(topic_, "robot_pointcloud_debug"), 10);
+  masked_pointcloud_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(
+    leaf_topic(topic_, "masked_points"), 10);
   RCLCPP_INFO(
     node_->get_logger(), "[%s] robot segmentation: %s -> %s (frame=%s)",
     name_.c_str(), topic_.c_str(), output_topic_.c_str(),
@@ -73,6 +76,8 @@ void RobotSegmentationCameraStrategy::destroy()
 {
   subscription_.reset();
   publisher_.reset();
+  robot_pointcloud_pub_.reset();
+  masked_pointcloud_pub_.reset();
 }
 
 // PORT: callback_depth / _mask_depth_image
@@ -252,6 +257,18 @@ void RobotSegmentationCameraStrategy::callback_depth(const sensor_msgs::msg::Ima
     } gpu_guard{gpu_barrier};
     const auto masked = bridge_->robot_segment(handle_, depth, k, cam_pose, qf, masks_json);
     publish_masked(masked.data, frame.height, frame.width, frame.encoding, msg.header.stamp);
+    if (masked_pointcloud_pub_ &&
+      masked_pointcloud_pub_->get_subscription_count() > 0)
+    {
+      // The cloud is the depth image's own pixels reprojected with its
+      // intrinsics, so it is expressed in the image's optical frame. `frame_id_`
+      // is the projection frame for the mask/mapper and may be a different
+      // frame (e.g. a `<camera>_curobo_frame` child of the camera link), which
+      // would shift the cloud against the raw depth points.
+      publish_masked_pointcloud(
+        masked.data, frame.height, frame.width, *intrinsics,
+        depth_frame_id_.empty() ? frame_id_ : depth_frame_id_, msg.header.stamp);
+    }
 
     // PORT: the points masked OUT as robot, in the base frame, for debug.
     // Gated on an actual subscriber (the transform + serialization is not free).
@@ -315,6 +332,51 @@ void RobotSegmentationCameraStrategy::publish_robot_pointcloud(
   msg.data.resize(points.size() * sizeof(float));
   std::memcpy(msg.data.data(), points.data(), msg.data.size());
   robot_pointcloud_pub_->publish(msg);
+}
+
+void RobotSegmentationCameraStrategy::publish_masked_pointcloud(
+  const std::vector<float> & masked, std::uint32_t h, std::uint32_t w,
+  const std::array<double, 9> & k, const std::string & cloud_frame,
+  const builtin_interfaces::msg::Time & stamp)
+{
+  const double fx = k[0], fy = k[4], cx = k[2], cy = k[5];
+  if (!(fx > 0.0) || !(fy > 0.0)) {
+    return;
+  }
+  std::vector<float> points;
+  points.reserve(static_cast<std::size_t>(h) * w / 2);
+  for (std::uint32_t v = 0; v < h; ++v) {
+    for (std::uint32_t u = 0; u < w; ++u) {
+      const std::size_t idx = static_cast<std::size_t>(v) * w + u;
+      const float z = idx < masked.size() ? masked[idx] : 0.0f;
+      if (!(z > 0.0f) || !std::isfinite(z)) {
+        continue;
+      }
+      points.push_back(static_cast<float>(
+        (static_cast<double>(u) - cx) * z / fx));
+      points.push_back(static_cast<float>(
+        (static_cast<double>(v) - cy) * z / fy));
+      points.push_back(z);
+    }
+  }
+  sensor_msgs::msg::PointCloud2 msg;
+  msg.header.stamp = stamp;
+  msg.header.frame_id = cloud_frame;
+  msg.height = 1;
+  msg.width = static_cast<std::uint32_t>(points.size() / 3);
+  msg.is_bigendian = false;
+  msg.is_dense = false;
+  msg.point_step = 12;
+  msg.row_step = 12 * msg.width;
+  sensor_msgs::msg::PointField field;
+  field.datatype = sensor_msgs::msg::PointField::FLOAT32;
+  field.count = 1;
+  field.name = "x"; field.offset = 0; msg.fields.push_back(field);
+  field.name = "y"; field.offset = 4; msg.fields.push_back(field);
+  field.name = "z"; field.offset = 8; msg.fields.push_back(field);
+  msg.data.resize(points.size() * sizeof(float));
+  std::memcpy(msg.data.data(), points.data(), msg.data.size());
+  masked_pointcloud_pub_->publish(msg);
 }
 
 void RobotSegmentationCameraStrategy::publish_masked(

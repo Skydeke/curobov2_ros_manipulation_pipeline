@@ -16,6 +16,7 @@ from tests.mock_curobo import MockCuroboServer
 class FakeRobot:
     commands: list = field(default_factory=list)
     driven: list = field(default_factory=list)
+    attach_states: list = field(default_factory=list)
 
     def gripper_command(self, **cmd):
         self.commands.append(dict(cmd))
@@ -37,8 +38,9 @@ class FakeRobot:
     def detach_object(self, payload=None):
         pass
 
-    def attach_object(self, payload):
-        pass
+    def attach_object(self, payload, joint_state=None):
+        self.attach_states.append(
+            [float(v) for v in (getattr(joint_state, "position", []) or [])])
 
 
 def _gripper_task() -> core.Task:

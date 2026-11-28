@@ -347,16 +347,112 @@ PlannerServices::PlannerServices(
       node_->get_logger(), "Failed to initialize planning request adapters: %s", e.what());
     throw;
   }
+
+  // Optional planning extension points. Unlike request adapters (which shape
+  // the request and therefore fail loudly), a missing or broken extension is
+  // isolated: the planner keeps serving without it.
+  try {
+    optimization_problems_ = std::make_unique<planning::OptimizationProblemChain>(node_);
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(
+      node_->get_logger(),
+      "Optimization problem plugins unavailable (%s); planning continues without them",
+      e.what());
+  }
+  try {
+    rollout_costs_ = std::make_unique<planning::RolloutCostChain>(node_);
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(
+      node_->get_logger(),
+      "Rollout cost plugins unavailable (%s); planning continues without them",
+      e.what());
+  }
+  try {
+    trajectory_post_processors_ =
+      std::make_unique<planning::TrajectoryPostProcessorChain>(node_);
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(
+      node_->get_logger(),
+      "Trajectory post-processor plugins unavailable (%s); planning continues "
+      "without them", e.what());
+  }
 }
 
 bool PlannerServices::adapt_goal(
-  curobov2_ros_interfaces::msg::TrajectoryGoal & goal, std::string & error)
+  curobov2_ros_interfaces::msg::TrajectoryGoal & goal, std::string & error,
+  adapters::AdapterChain::RequestBounds * bounds)
 {
+  if (bounds != nullptr) {
+    *bounds = adapters::AdapterChain::RequestBounds{};
+  }
   if (!request_adapters_ || !request_adapters_->enabled()) {
     return true;
   }
   const std::vector<float> start = resolve_start(goal.start_pose.name, goal.start_pose.position);
-  return request_adapters_->adapt(goal, start, pose_resolver_, error);
+  adapters::AdapterChain::RequestBounds adapted;
+  if (!request_adapters_->adapt(goal, start, pose_resolver_, error, adapted)) {
+    return false;
+  }
+  if (bounds != nullptr) {
+    *bounds = std::move(adapted);
+  }
+  return true;
+}
+
+std::string PlannerServices::check_request_bounds(
+  const std::vector<std::string> & names,
+  const std::vector<std::vector<double>> & rows,
+  const adapters::AdapterChain::RequestBounds & bounds) const
+{
+  if (bounds.narrowed.empty()) {
+    return {};
+  }
+  // The position bound is a COST in cuRobo, not a projection: even when the
+  // solver knows the window it can finish a few tenths of a degree / a couple
+  // of millimetres outside it. Anything larger means the plan genuinely left
+  // the window and must not be executed.
+  constexpr double kPositionTolerance = 2.0e-3;   // metres
+  constexpr double kAngleTolerance = 5.0e-3;      // radians (~0.29 deg)
+  for (std::size_t j = 0; j < bounds.narrowed.size(); ++j) {
+    if (bounds.narrowed[j] == 0) {
+      continue;
+    }
+    if (j >= bounds.lower.size() || j >= bounds.upper.size()) {
+      return "adapter narrowed joint index " + std::to_string(j) +
+             " but supplied no bounds";
+    }
+    const std::string name = j < names.size() ? names[j] : std::string();
+    if (name.empty()) {
+      return "adapter narrowed joint index " + std::to_string(j) +
+             " but the plan has no name for it";
+    }
+    const double low = bounds.lower[j];
+    const double high = bounds.upper[j];
+    if (!std::isfinite(low) || !std::isfinite(high) || low >= high) {
+      return "narrowed bounds for '" + name + "' are not a finite interval";
+    }
+    // Continuous joints are reported on a +/-pi chart, so compare the wrapped
+    // offset from the window centre instead of the raw value.
+    const bool continuous = is_continuous_joint(continuous_joint_names_, name);
+    const double center = 0.5 * (low + high);
+    const double half = 0.5 * (high - low);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      if (j >= rows[r].size()) {
+        continue;
+      }
+      const double value = rows[r][j];
+      const double tolerance = continuous ? kAngleTolerance : kPositionTolerance;
+      const bool inside = continuous ?
+        std::abs(std::remainder(value - center, kTwoPiContinuous)) <= half + tolerance :
+        (value >= low - tolerance && value <= high + tolerance);
+      if (!inside) {
+        return "'" + name + "' = " + std::to_string(value) +
+               " at trajectory point " + std::to_string(r) + " is outside [" +
+               std::to_string(low) + ", " + std::to_string(high) + "]";
+      }
+    }
+  }
+  return {};
 }
 
 // PORT: joint_order.resolve_start_pose (name reorder, prefix padding from the
@@ -523,32 +619,26 @@ bool PlannerServices::prepare_continuous_joints(
       // turn, so at most one 2*pi multiple lands inside them; apply it -- the
       // same "same physical pose" repair the continuous joints get. A genuinely
       // out-of-range joint has no such multiple and is left untouched.
+      const bool has_target = !request.joint_target.empty() &&
+        request.joint_target.size() == dof;
       const double requested_start = request.start[c];
-      if (std::isfinite(lo) && std::isfinite(hi) &&
-        (requested_start < lo || requested_start > hi))
-      {
-        const double k = std::round(
-          (0.5 * (lo + hi) - requested_start) / kTwoPiContinuous);
-        const double lifted = requested_start + k * kTwoPiContinuous;
-        if (lifted >= lo && lifted <= hi) {
-          const bool has_target = !request.joint_target.empty() &&
-            request.joint_target.size() == dof;
-          const double requested_target =
-            has_target ? static_cast<double>(request.joint_target[c]) : lifted;
-          request.start[c] = static_cast<float>(lifted);
-          if (has_target) {
-            // Shortest path from the lifted start, exactly like a continuous
-            // joint: the requested target may itself be on either branch.
-            request.joint_target[c] = static_cast<float>(
-              lifted + wrap_pi(requested_target - lifted));
-          }
-          RCLCPP_INFO(
-            node_->get_logger(),
-            "Bounded joint %s: requested start %.6f is outside [%.4f, %.4f]; "
-            "lifted by %+.6f rad to %.6f (wrapped encoder reading)",
-            name.c_str(), requested_start, lo, hi,
-            k * kTwoPiContinuous, lifted);
+      const double requested_target =
+        has_target ? static_cast<double>(request.joint_target[c]) : requested_start;
+      const BoundedJointLift bounded = lift_bounded_joint_into_limits(
+        requested_start, has_target, requested_target, lo, hi);
+      if (bounded.lifted) {
+        request.start[c] = static_cast<float>(bounded.start);
+        if (has_target) {
+          request.joint_target[c] = static_cast<float>(bounded.target);
         }
+        RCLCPP_INFO(
+          node_->get_logger(),
+          "Bounded joint %s: requested start %.6f is outside [%.4f, %.4f]; "
+          "lifted by %+.6f rad to branch %.6f (target %s) (wrapped encoder "
+          "reading)",
+          name.c_str(), requested_start, lo, hi,
+          bounded.shift, bounded.start,
+          has_target ? std::to_string(bounded.target).c_str() : "(none)");
       }
       continue;
     }
@@ -921,7 +1011,8 @@ void PlannerServices::stage_preview(
 // PORT: unified_planner_node._plan_trajectory_goal (result assembly)
 void PlannerServices::fill_result(
   TrajectoryPlanner * planner, const curobov2_ros_interfaces::msg::TrajectoryGoal & goal,
-  curobov2_ros_interfaces::msg::TrajectoryResult & out)
+  curobov2_ros_interfaces::msg::TrajectoryResult & out,
+  const adapters::AdapterChain::RequestBounds & bounds)
 {
   // PORT: single_planner._plan_trajectory_goal -> lane_plan.call - serialize
   // every plan on the plan lane (the shared MotionPlanner is not thread-safe).
@@ -994,6 +1085,141 @@ void PlannerServices::fill_result(
     return;
   }
 
+  // Hand the adapter's narrowed bounds to the solver. The optimiser must know
+  // the window; validating the result afterwards is only the safety net.
+  // `build_request` lifted the start/goal onto the continuous-joint chart the
+  // plan is reported on, so lift the bounds by the same per-joint shift.
+  if (!bounds.narrowed.empty()) {
+    request.bound_lower = bounds.lower;
+    request.bound_upper = bounds.upper;
+    request.bound_narrowed = bounds.narrowed;
+    for (std::size_t j = 0;
+      j < request.bound_narrowed.size() && j < request.window_shift.size(); ++j)
+    {
+      if (request.bound_narrowed[j] == 0) {
+        continue;
+      }
+      request.bound_lower[j] += request.window_shift[j];
+      request.bound_upper[j] += request.window_shift[j];
+    }
+  }
+
+  // POSE LEGS: the goal joint values come from IK, not from a joint_target.
+  // Constrain every continuous joint of the solver to the one-turn band around
+  // the leg start so IK cannot return the far 2*pi representation. This is the
+  // pose wrap bug: a 0.07 rad physical move became a 6.2 rad whole-turn turn.
+  //
+  // The band only NARROWS a bound that is already in force. `base_yaw_joint` is
+  // continuous, so a blind overwrite replaced the follow-base adapter's anchored
+  // window (and the +/-1 mrad Cartesian lock) with +/-pi and let the solver
+  // rotate the whole base during a pose leg; the plan then left the adapter
+  // window and was rejected. Intersecting keeps the adapter window.
+  if (request.joint_target.empty() && !continuous_joint_names_.empty()) {
+    // Whether the request already carries cspace bounds (the adapter chain ran
+    // and returned model limits for every joint). Empty means "no adapter
+    // bounds"; the model limits are then read from the bridge below.
+    const bool request_has_bounds = !bounds.narrowed.empty() &&
+      request.bound_lower.size() >= joint_names_.size() &&
+      request.bound_upper.size() >= joint_names_.size();
+    if (request.bound_lower.size() < joint_names_.size()) {
+      request.bound_lower.resize(joint_names_.size(), 0.0);
+    }
+    if (request.bound_upper.size() < joint_names_.size()) {
+      request.bound_upper.resize(joint_names_.size(), 0.0);
+    }
+    if (request.bound_narrowed.size() < joint_names_.size()) {
+      request.bound_narrowed.resize(joint_names_.size(), 0);
+    }
+    // Model limits for joints no adapter narrowed. They are on the raw chart,
+    // so they are shifted onto the chart request.start lives on below.
+    curobo_runtime::JointLimitsOutcome limits;
+    {
+      try {
+        limits = bridge_->joint_limits(handle_);
+      } catch (const std::exception & e) {
+        RCLCPP_WARN_THROTTLE(
+          node_->get_logger(), *node_->get_clock(), 5000,
+          "Continuous pose band: model limits unavailable (%s); using the band alone",
+          e.what());
+      }
+    }
+    const bool limits_usable =
+      limits.positions.data.size() >= 2 * joint_names_.size();
+    for (std::size_t c = 0; c < joint_names_.size() && c < request.start.size(); ++c) {
+      if (!is_continuous_joint(continuous_joint_names_, joint_names_[c])) {
+        continue;
+      }
+      double centre = static_cast<double>(request.start[c]);
+      const double half_turn = kPiContinuous - kContinuousWindowMargin;
+      const double shift = c < request.window_shift.size() ?
+        request.window_shift[c] : 0.0;
+      double lower = centre - half_turn;
+      double upper = centre + half_turn;
+      const bool adapter_narrowed = request.bound_narrowed[c] != 0;
+      if (adapter_narrowed) {
+        // Adapter-narrowed bounds were already lifted by window_shift above.
+        lower = request.bound_lower[c];
+        upper = request.bound_upper[c];
+      } else if (request_has_bounds) {
+        // Model bounds copied into request.bound_lower/upper, raw chart.
+        lower = request.bound_lower[c] + shift;
+        upper = request.bound_upper[c] + shift;
+      } else if (limits_usable) {
+        lower = limits.positions.data[c] + shift;
+        upper = limits.positions.data[joint_names_.size() + c] + shift;
+      }
+      // Put the leg's start on the chart branch nearest the model window
+      // centre, then build the one-turn band there. A wrist reported at
+      // +2*pi is physically at zero; leaving the band at [pi, 2*pi] excludes
+      // every IK solution at 0 and makes an otherwise reachable pose leg fail.
+      // The same whole-turn shift is added to window_shift, so the planned
+      // trajectory is unshifted back onto the measured encoder branch before
+      // execution.
+      double chart_shift = 0.0;
+      if (!adapter_narrowed && limits_usable) {
+        // The model window is a property of the joint and stays centred on the
+        // model's own zero; only the START is moved into it. Using the
+        // adapter-shifted request bounds as the model window put the window at
+        // [-18.8, -6.3] and excluded the physical zero again.
+        const double model_lower = limits.positions.data[c];
+        const double model_upper = limits.positions.data[joint_names_.size() + c];
+        if (model_upper - model_lower >= kTwoPiContinuous - 1.0e-6) {
+          const double model_centre = 0.5 * (model_lower + model_upper);
+          if (centre - model_centre > half_turn) {
+            chart_shift = -kTwoPiContinuous;
+          } else if (model_centre - centre > half_turn) {
+            chart_shift = kTwoPiContinuous;
+          }
+        }
+        lower = model_lower;
+        upper = model_upper;
+      }
+      if (chart_shift != 0.0) {
+        centre += chart_shift;
+        request.start[c] = static_cast<float>(centre);
+        request.window_shift[c] = chart_shift;
+        RCLCPP_INFO(
+          node_->get_logger(),
+          "Continuous pose band on %s: lifted start by %+.6f rad onto the "
+          "model-centred chart before constraining the leg",
+          joint_names_[c].c_str(), chart_shift);
+      }
+      const ContinuousBand band = intersect_continuous_band(centre, lower, upper);
+      request.bound_lower[c] = band.lower;
+      request.bound_upper[c] = band.upper;
+      request.bound_narrowed[c] = 1;
+      if (!adapter_narrowed && (band.lower > lower + 1.0e-12 ||
+        band.upper < upper - 1.0e-12))
+      {
+        RCLCPP_INFO(
+          node_->get_logger(),
+          "Continuous pose band on %s: [%.6f, %.6f] around start %.6f "
+          "(model [%.6f, %.6f])",
+          joint_names_[c].c_str(), band.lower, band.upper, centre, lower, upper);
+      }
+    }
+  }
+
   // A non-empty target_joint_positions is an unambiguous JOINT-space segment
   // (the RViz Joints tab / named poses send this without switching planner, and
   // the tab documents "a non-empty target_joint_positions switches the planner
@@ -1027,6 +1253,25 @@ void PlannerServices::fill_result(
         "Pose goal: using %s (was %s) for this request",
         classic->get_planner_name().c_str(), planner->get_planner_name().c_str());
       effective = classic;
+    }
+  }
+
+  // Custom optimization-problem hook: adjust request-level problem data before
+  // the solver. A plugin may reject the problem. A plugin that throws is
+  // disabled and skipped by the chain, never aborting the plan.
+  if (optimization_problems_ && optimization_problems_->enabled()) {
+    planning::OptimizationProblemContext problem_context{
+      request, joint_names_, effective->get_planner_name(), ""};
+    if (!optimization_problems_->build(problem_context)) {
+      out.success = false;
+      out.message = problem_context.error.empty() ?
+        "Optimization problem rejected by a planning plugin" : problem_context.error;
+      out.selected_goal_index.push_back(-1);
+      out.selected_seed_index.push_back(-1);
+      out.stats.problems = 1;
+      out.stats.waypoints_planned = static_cast<std::uint32_t>(goal.goalsets.size());
+      RCLCPP_ERROR(node_->get_logger(), "Planning failed: %s", out.message.c_str());
+      return;
     }
   }
 
@@ -1246,7 +1491,23 @@ void PlannerServices::fill_result(
       node_->get_logger(), "Planning failed: %s\n%s", result.message.c_str(),
       feedback.c_str());
     out.success = false;
-    out.message = result.message;
+    // A client that only surfaces `message` (the task constructor, the RViz
+    // status line) otherwise reads "no solution found" and cannot tell a
+    // start-state self-collision from an unreachable goal from a solver limit.
+    // Carry the solver's own status and the attributed contacts along.
+    std::string reason = result.message;
+    if (!outcome.status.empty() && outcome.status != "no solution") {
+      reason += " [" + outcome.status + "]";
+    }
+    const bool contacts =
+      !start_collisions.world_contacts.empty() || !start_collisions.self_contacts.empty() ||
+      !start_collisions.cspace_violations.empty() ||
+      !goal_collisions.world_contacts.empty() || !goal_collisions.self_contacts.empty() ||
+      !goal_collisions.cspace_violations.empty();
+    if (contacts) {
+      reason += "\n" + feedback;
+    }
+    out.message = reason;
     // PORT: _fill_collision_diagnostics (populated on failure only).
     fill_state_collisions("start", start_collisions, out.start_state_collisions);
     fill_state_collisions("goal", goal_collisions, out.end_state_collisions);
@@ -1274,29 +1535,68 @@ void PlannerServices::fill_result(
   const std::int64_t vdof = outcome.velocity.shape.size() > 1 ? outcome.velocity.shape[1] : 0;
   const std::vector<std::string> & out_names =
     outcome.joint_names.empty() ? joint_names_ : outcome.joint_names;
-  // One extra whole-turn constant per continuous joint, chosen so the FIRST
-  // point lands in the canonical chart (-pi, pi]. Subtracting window_shift
-  // alone only restores the MEASURED branch, which in this cell keeps winding
-  // (joint counters accumulate turns: joint_6 has read -135 rad), so the
-  // client's plan chain would carry the wind-up into the next stage's
-  // requested start and every leg would have to be lifted back by whole turns.
-  //
-  // This is a whole-trajectory constant, NOT a per-point wrap: it is added to
-  // every point identically, so the path is preserved exactly -- including a
-  // motion of more than one turn -- and only the branch the client sees is
-  // canonical. The server still lifts the start to the measured branch
-  // internally for execution continuity (and align_trajectory_to_measured
-  // re-anchors the replay), so the physical plan is unchanged.
+
+  // Rollout cost/constraint extension points. They run on the selected rollout
+  // and the solver's considered-candidate metadata AFTER the solve. They cannot
+  // change cuRobo's objective (the native artifact owns its cost kernels), but
+  // they may add named cost terms and reject an unsuitable rollout.
+  planning::RolloutCostContext rollout_context{
+    request, outcome, effective->get_planner_name(),
+    planning::RolloutCosts::from_outcome(outcome), ""};
+  bool plugin_rejected = false;
+  std::string plugin_error;
+  if (optimization_problems_ && optimization_problems_->enabled() &&
+    !optimization_problems_->evaluate(rollout_context))
+  {
+    plugin_rejected = true;
+    plugin_error = rollout_context.error;
+  } else if (rollout_costs_ && rollout_costs_->enabled() &&
+    !rollout_costs_->evaluate(rollout_context))
+  {
+    plugin_rejected = true;
+    plugin_error = rollout_context.error;
+  }
+  if (plugin_rejected) {
+    out.success = false;
+    out.message = plugin_error.empty() ?
+      "Planning rejected by a planning plugin" : plugin_error;
+    out.selected_goal_index.push_back(-1);
+    out.selected_seed_index.push_back(-1);
+    out.stats.problems = outcome.problems;
+    out.stats.waypoints_planned = static_cast<std::uint32_t>(goal.goalsets.size());
+    out.stats.candidates_generated = outcome.candidates_generated;
+    out.stats.candidates_solved = outcome.candidates_solved;
+    out.stats.candidates_pruned = outcome.candidates_pruned;
+    out.stats.solver_time_s = outcome.solver_time_s;
+    out.stats.position_error_mm = outcome.position_error_mm;
+    out.stats.motion_time_s = outcome.motion_time_s;
+    append_considered_rows(outcome, out.stats.considered);
+    RCLCPP_ERROR(node_->get_logger(), "Planning failed: %s", out.message.c_str());
+    return;
+  }
+  if (rollout_context.costs.has_solver_costs || !rollout_context.costs.terms.empty()) {
+    RCLCPP_INFO(
+      node_->get_logger(), "%s rollout costs: %s",
+      effective->get_planner_name().c_str(), rollout_context.costs.summary().c_str());
+  }
+
+  // Shift the reported trajectory by one whole-turn constant per continuous
+  // joint so its first point is in (-pi, pi]. window_shift alone restores the
+  // measured branch, which accumulates turns across chained segments. The
+  // constant is the same for every point, so the path is unchanged; the
+  // server lifts the start back to the measured branch for execution.
   std::vector<double> canonical_shift(static_cast<std::size_t>(dof), 0.0);
   for (std::int64_t j = 0; j < dof; ++j) {
-    const std::string & joint_name = static_cast<std::size_t>(j) < out_names.size() ?
+    const std::string & joint_name =
+      static_cast<std::size_t>(j) < out_names.size() ?
       out_names[static_cast<std::size_t>(j)] : std::string();
     if (joint_name.empty() ||
       !is_continuous_joint(continuous_joint_names_, joint_name))
     {
       continue;
     }
-    const double shift = static_cast<std::size_t>(j) < request.window_shift.size() ?
+    const double shift =
+      static_cast<std::size_t>(j) < request.window_shift.size() ?
       request.window_shift[static_cast<std::size_t>(j)] : 0.0;
     const double first =
       outcome.positions.data[static_cast<std::size_t>(j)] - shift;
@@ -1308,29 +1608,117 @@ void PlannerServices::fill_result(
   position_rows.reserve(static_cast<std::size_t>(rows));
   velocity_rows.reserve(static_cast<std::size_t>(rows));
   for (std::int64_t t = 0; t < rows; ++t) {
-    sensor_msgs::msg::JointState js;
-    js.name = out_names;
+    std::vector<double> position;
+    std::vector<double> velocity;
+    position.reserve(static_cast<std::size_t>(dof));
     for (std::int64_t j = 0; j < dof; ++j) {
       // Remove the whole-turn window shift plus the canonicalising constant.
       // Both are per-joint constants, so the physical path (FK/collision) is
       // unchanged; no per-point rewrite happens after validation.
       const double shift = static_cast<std::size_t>(j) < request.window_shift.size() ?
         request.window_shift[static_cast<std::size_t>(j)] : 0.0;
-      js.position.push_back(
+      position.push_back(
         outcome.positions.data[static_cast<std::size_t>(t * dof + j)] - shift -
         canonical_shift[static_cast<std::size_t>(j)]);
     }
     if (vdof > 0 &&
       outcome.velocity.data.size() >= static_cast<std::size_t>((t + 1) * vdof))
     {
+      velocity.reserve(static_cast<std::size_t>(vdof));
       for (std::int64_t j = 0; j < vdof; ++j) {
-        js.velocity.push_back(outcome.velocity.data[static_cast<std::size_t>(t * vdof + j)]);
+        velocity.push_back(
+          outcome.velocity.data[static_cast<std::size_t>(t * vdof + j)]);
       }
     }
-    position_rows.push_back(js.position);
-    velocity_rows.push_back(js.velocity);
-    out.trajectory.push_back(js);
+    position_rows.push_back(std::move(position));
+    velocity_rows.push_back(std::move(velocity));
   }
+
+  // Trajectory post-processing extension point. It sees the reported branch and
+  // may resample, smooth, repair or reject before the result is published. A
+  // plugin that throws is disabled and the unmodified trajectory continues.
+  planning::TrajectoryContext trajectory_context{
+    out_names, std::move(position_rows), std::move(velocity_rows), 0.0, ""};
+  if (trajectory_post_processors_ && trajectory_post_processors_->enabled()) {
+    if (!trajectory_post_processors_->process(trajectory_context)) {
+      out.success = false;
+      out.message = trajectory_context.error.empty() ?
+        "Trajectory rejected by a planning plugin" : trajectory_context.error;
+      out.selected_goal_index.push_back(-1);
+      out.selected_seed_index.push_back(-1);
+      out.stats.problems = outcome.problems;
+      out.stats.waypoints_planned = static_cast<std::uint32_t>(goal.goalsets.size());
+      out.stats.candidates_generated = outcome.candidates_generated;
+      out.stats.candidates_solved = outcome.candidates_solved;
+      out.stats.candidates_pruned = outcome.candidates_pruned;
+      out.stats.solver_time_s = outcome.solver_time_s;
+      out.stats.position_error_mm = outcome.position_error_mm;
+      out.stats.motion_time_s = outcome.motion_time_s;
+      append_considered_rows(outcome, out.stats.considered);
+      RCLCPP_ERROR(node_->get_logger(), "Planning failed: %s", out.message.c_str());
+      return;
+    }
+  }
+  position_rows = std::move(trajectory_context.positions);
+  velocity_rows = std::move(trajectory_context.velocity);
+
+  for (std::size_t t = 0; t < position_rows.size(); ++t) {
+    sensor_msgs::msg::JointState js;
+    js.name = out_names;
+    js.position = position_rows[t];
+    if (t < velocity_rows.size()) {
+      js.velocity = velocity_rows[t];
+    }
+    out.trajectory.push_back(std::move(js));
+  }
+  // Fail closed on the request bounds an adapter narrowed. cuRobo has no
+  // path-constraint field on the wire message, so the adapter narrows the
+  // request bounds and the server guarantees that the trajectory it returns
+  // actually stays inside them. Without this a "window" would only be advice.
+  const std::string bounds_error =
+    check_request_bounds(out_names, position_rows, bounds);
+  if (!bounds_error.empty()) {
+    out.success = false;
+    out.message = "Planned trajectory violates the request bounds: " + bounds_error;
+    out.trajectory.clear();
+    out.selected_goal_index.push_back(-1);
+    out.selected_seed_index.push_back(-1);
+    out.stats.problems = outcome.problems;
+    out.stats.waypoints_planned = static_cast<std::uint32_t>(goal.goalsets.size());
+    out.stats.candidates_generated = outcome.candidates_generated;
+    out.stats.candidates_solved = outcome.candidates_solved;
+    out.stats.candidates_pruned = outcome.candidates_pruned;
+    out.stats.solver_time_s = outcome.solver_time_s;
+    out.stats.position_error_mm = outcome.position_error_mm;
+    out.stats.motion_time_s = outcome.motion_time_s;
+    RCLCPP_ERROR(node_->get_logger(), "Planning failed: %s", out.message.c_str());
+    return;
+  }
+  // Fail closed on a whole-turn step between adjacent samples of a continuous
+  // joint. The replay path already refuses this, but reporting it at PLAN time
+  // names the failing leg before the chain is committed (and prevents a
+  // multi-candidate pose solve from splicing two IK branches into one plan).
+  const auto continuity = check_trajectory_continuity(
+    out_names, position_rows, continuous_joint_names_);
+  if (!continuity.ok) {
+    out.success = false;
+    out.message = "Planned trajectory crosses a continuous-joint branch: " +
+      continuity.error;
+    out.trajectory.clear();
+    out.selected_goal_index.push_back(-1);
+    out.selected_seed_index.push_back(-1);
+    out.stats.problems = outcome.problems;
+    out.stats.waypoints_planned = static_cast<std::uint32_t>(goal.goalsets.size());
+    out.stats.candidates_generated = outcome.candidates_generated;
+    out.stats.candidates_solved = outcome.candidates_solved;
+    out.stats.candidates_pruned = outcome.candidates_pruned;
+    out.stats.solver_time_s = outcome.solver_time_s;
+    out.stats.position_error_mm = outcome.position_error_mm;
+    out.stats.motion_time_s = outcome.motion_time_s;
+    RCLCPP_ERROR(node_->get_logger(), "Planning failed: %s", out.message.c_str());
+    return;
+  }
+
   // The native planner samples the TIME-OPTIMIZED executable trajectory on a
   // uniform grid whose interval is generally NOT interpolation_dt: a short
   // joint move can be sampled at ~13 ms while a long one is ~28 ms. The
@@ -1341,9 +1729,10 @@ void PlannerServices::fill_result(
     node_->has_parameter("interpolation_dt") ?
     node_->get_parameter("interpolation_dt").as_double() : 0.025;
   double sample_dt = fallback_dt;
-  if (rows > 1 && std::isfinite(outcome.motion_time_s) && outcome.motion_time_s > 0.0) {
+  const std::size_t final_rows = position_rows.size();
+  if (final_rows > 1 && std::isfinite(outcome.motion_time_s) && outcome.motion_time_s > 0.0) {
     const double candidate =
-      outcome.motion_time_s / static_cast<double>(rows - 1);
+      outcome.motion_time_s / static_cast<double>(final_rows - 1);
     if (std::isfinite(candidate) && candidate > 1.0e-5 && candidate < 10.0) {
       sample_dt = candidate;
     }
@@ -1362,6 +1751,11 @@ void PlannerServices::fill_result(
         "using the velocity-consistent interval", sample_dt, *velocity_dt);
       sample_dt = *velocity_dt;
     }
+  }
+  // A post processor may deliberately re-time the trajectory. Its explicit
+  // interval wins over the runtime-derived estimate.
+  if (trajectory_context.dt > 0.0) {
+    sample_dt = trajectory_context.dt;
   }
   out.dt = sample_dt;
   out.success = true;
@@ -1552,13 +1946,14 @@ void PlannerServices::handle_generate_trajectory(
   }
   auto goal = request->request;
   std::string adapter_error;
-  if (!adapt_goal(goal, adapter_error)) {
+  adapters::AdapterChain::RequestBounds bounds;
+  if (!adapt_goal(goal, adapter_error, &bounds)) {
     response->response.success = false;
     response->response.message = "Request adapter rejected: " + adapter_error;
     return;
   }
   on_plan_lane(
-    lane_plan_, [&]() {fill_result(planner, goal, response->response);});
+    lane_plan_, [&]() {fill_result(planner, goal, response->response, bounds);});
   // Surface the same failure diagnostics at the service's top level. Clients
   // that only look at the outer response still get the start/goal collision
   // attribution when a plan they expected to succeed failed.
@@ -1582,14 +1977,15 @@ void PlannerServices::handle_generate_trajectory_batch(
   for (std::size_t i = 0; i < request->requests.size(); ++i) {
     auto goal = request->requests[i];
     std::string adapter_error;
-    if (!adapt_goal(goal, adapter_error)) {
+    adapters::AdapterChain::RequestBounds bounds;
+    if (!adapt_goal(goal, adapter_error, &bounds)) {
       response->responses[i].success = false;
       response->responses[i].message = "Request adapter rejected: " + adapter_error;
       all_ok = false;
       continue;
     }
     on_plan_lane(lane_plan_, [&]() {
-        fill_result(planner, goal, response->responses[i]);
+        fill_result(planner, goal, response->responses[i], bounds);
       });
     all_ok = all_ok && response->responses[i].success;
   }

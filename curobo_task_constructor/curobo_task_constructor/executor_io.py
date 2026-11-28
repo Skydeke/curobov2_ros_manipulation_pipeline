@@ -390,7 +390,7 @@ def drive_solution_dict(robot, d, applied_ops=None,
     segments = list((d or {}).get("sub_trajectories", None) or [])
     total = len(segments)
 
-    def _apply(kind, payload) -> None:
+    def _apply(kind, payload, joint_state=None) -> None:
         key = (kind, getattr(payload, "name", payload)
                if kind == "add" else payload)
         if key in applied_ops:
@@ -405,7 +405,7 @@ def drive_solution_dict(robot, d, applied_ops=None,
         elif kind == "detach_all":
             robot.detach_object(None)
         elif kind == "attach":
-            robot.attach_object(payload)
+            robot.attach_object(payload, joint_state=joint_state)
         elif kind == "detach":
             robot.detach_object(payload)
         else:
@@ -416,9 +416,14 @@ def drive_solution_dict(robot, d, applied_ops=None,
             return results, None, True
         info = seg.get("info", {}) if isinstance(seg, dict) else {}
         diff = seg.get("scene_diff", {}) if isinstance(seg, dict) else {}
-        for op in _scene_ops_from_dict(diff.get("before", {}) or {}):
-            _apply(op[0], op[1])
         replay_goal = seg.get("replay_goal", {}) or {}
+        # Parse the start state before the scene ops: an attach op in this
+        # segment's "before" diff must be fitted at that state.
+        req = (None if replay_goal.get("gripper_command")
+               else _plan_request_from_dict(replay_goal))
+        fit_state = getattr(req, "start_pose", None) if req is not None else None
+        for op in _scene_ops_from_dict(diff.get("before", {}) or {}):
+            _apply(op[0], op[1], joint_state=fit_state)
         gripper = (replay_goal.get("gripper_command")
                    if isinstance(replay_goal, dict) else None)
         if gripper:
@@ -431,7 +436,6 @@ def drive_solution_dict(robot, d, applied_ops=None,
             for op in _scene_ops_from_dict(diff.get("after", {}) or {}):
                 _apply(op[0], op[1])
             continue
-        req = _plan_request_from_dict(replay_goal)
         if req is None:
             for op in _scene_ops_from_dict(diff.get("after", {}) or {}):
                 _apply(op[0], op[1])

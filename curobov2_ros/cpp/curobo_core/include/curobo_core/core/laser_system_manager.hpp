@@ -10,6 +10,7 @@
 
 #include "curobo_core/lasers/laser_cfg.hpp"
 #include "curobo_core/lasers/laser_context.hpp"
+#include "curobo_core/lasers/laser_strategy.hpp"
 #include "curobo_runtime/bridge.hpp"
 #include "curobo_runtime/gpu_lanes.hpp"
 
@@ -36,6 +37,9 @@ private:
   curobo_runtime::RobotHandle handle_;
   curobo_runtime::GpuLane * lane_ = nullptr;
   std::unique_ptr<LaserContext> laser_context_;
+  // Strategies own the subscriptions and worker threads; the manager must keep
+  // them alive for the life of the node.
+  std::vector<std::shared_ptr<LaserStrategy>> strategies_;
   std::vector<PerceptionLaserCfg> laser_cfgs_;
   int num_lasers_ = 0;
   int lidar_image_height_ = 0;

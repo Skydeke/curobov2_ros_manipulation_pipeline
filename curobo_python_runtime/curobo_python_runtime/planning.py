@@ -149,6 +149,148 @@ def _clamp_to_limits(entry, positions):
     return out
 
 
+def _iter_rollouts(planner):
+    """Robot rollouts reachable from a MotionPlanner (IK, TrajOpt, graph)."""
+    seen = set()
+
+    def emit(rollout):
+        if rollout is None or id(rollout) in seen:
+            return None
+        seen.add(id(rollout))
+        return rollout
+
+    for name in ("ik_solver", "trajopt_solver", "graph_planner"):
+        solver = getattr(planner, name, None)
+        if solver is None:
+            continue
+        core = getattr(solver, "core", None)
+        if core is not None:
+            for attr in ("metrics_rollout", "auxiliary_rollout"):
+                rollout = emit(getattr(core, attr, None))
+                if rollout is not None:
+                    yield rollout
+            for rollout in (getattr(core, "optimizer_rollouts", None) or []):
+                rollout = emit(rollout)
+                if rollout is not None:
+                    yield rollout
+        # Graph planners (BiRRT / PRM) own their rollouts directly.
+        for attr in ("auxiliary_rollout", "metrics_rollout"):
+            rollout = emit(getattr(solver, attr, None))
+            if rollout is not None:
+                yield rollout
+
+
+def _iter_cost_managers(rollout):
+    names = (
+        "cost_manager", "metrics_cost_manager",
+        "constraint_manager", "metrics_constraint_manager",
+        "hybrid_cost_constraint_manager", "metrics_hybrid_cost_constraint_manager",
+        "metrics_convergence_manager",
+    )
+    seen = set()
+    for name in names:
+        manager = getattr(rollout, name, None)
+        if manager is not None and id(manager) not in seen:
+            seen.add(id(manager))
+            yield manager
+    for manager in (getattr(rollout, "_cost_manager_list", None) or []):
+        if manager is not None and id(manager) not in seen:
+            seen.add(id(manager))
+            yield manager
+
+
+class _request_bounds:
+    """Narrow the planner's own cspace position bounds for one solve.
+
+    A request may carry per-joint bounds an adapter narrowed (the base
+    window). cuRobo plans against the model limits, so without this the
+    optimiser does not know the window exists and the returned path can leave
+    it. ``RobotStateTransition.joint_limits`` IS the kinematics' JointLimits and
+    ``action_bound_lows/highs`` are views into it, so writing the position rows
+    in place updates every transition model, the IK clamp, the seed action
+    bounds and the graph sampler. The cost configs cloned the bounds at build
+    time, so they are patched as well. Everything is restored on exit; no code
+    under ``curobo/`` is changed.
+    """
+
+    def __init__(self, planner, req):
+        self._planner = planner
+        self._lower = req.get("bound_lower")
+        self._upper = req.get("bound_upper")
+        self._narrowed = req.get("bound_narrowed")
+        self._saved = []
+
+    def __enter__(self):
+        if not self._narrowed or self._lower is None or self._upper is None:
+            return self
+        for position in self._position_tensors():
+            self._narrow(position)
+        return self
+
+    def __exit__(self, *exc_info):
+        for tensor, index, old in reversed(self._saved):
+            tensor[index] = old
+        self._saved.clear()
+        return False
+
+    def _position_tensors(self):
+        seen = set()
+
+        def fresh(tensor):
+            if tensor is None or id(tensor) in seen:
+                return None
+            seen.add(id(tensor))
+            return tensor
+
+        kinematics = getattr(self._planner, "kinematics", None)
+        getter = getattr(kinematics, "get_joint_limits", None)
+        if callable(getter):
+            try:
+                limits = getter()
+            except Exception:
+                limits = None
+            position = fresh(getattr(limits, "position", None))
+            if position is not None:
+                yield position
+        for rollout in _iter_rollouts(self._planner):
+            transition = getattr(rollout, "transition_model", None)
+            limits = getattr(transition, "joint_limits", None)
+            position = fresh(getattr(limits, "position", None))
+            if position is not None:
+                yield position
+            for manager in _iter_cost_managers(rollout):
+                components = getattr(manager, "get_cost_components", None)
+                if not callable(components):
+                    continue
+                try:
+                    costs = components()
+                except Exception:
+                    continue
+                for cost in (costs or {}).values():
+                    cfg = getattr(cost, "config", None)
+                    limits = getattr(cfg, "joint_limits", None)
+                    position = fresh(getattr(limits, "position", None))
+                    if position is not None:
+                        yield position
+
+    def _narrow(self, position):
+        import torch
+
+        if not isinstance(position, torch.Tensor) or position.ndim != 2:
+            return
+        if position.shape[1] != len(self._narrowed):
+            return
+        for index, narrowed in enumerate(self._narrowed):
+            if not int(narrowed):
+                continue
+            self._saved.append(
+                (position, (0, index), position[0, index].clone()))
+            self._saved.append(
+                (position, (1, index), position[1, index].clone()))
+            position[0, index] = float(self._lower[index])
+            position[1, index] = float(self._upper[index])
+
+
 def plan_cspace(handle: int, req) -> dict:
     """Joint-space plan (PORT: joint_space_planner._plan_trajectory)."""
     import numpy as np
@@ -168,10 +310,12 @@ def plan_cspace(handle: int, req) -> dict:
     names = planner.kinematics.joint_names
     start_state = JointState.from_position(start, joint_names=names)
     goal_state = JointState.from_position(goal, joint_names=names)
-    result = planner.plan_cspace(
-        goal_state, start_state,
-        max_attempts=int(req.get("max_attempts", 1)),
-        enable_graph_attempt=int(req.get("enable_graph_attempt", 1)))
+    result = None
+    with _request_bounds(planner, req):
+        result = planner.plan_cspace(
+            goal_state, start_state,
+            max_attempts=int(req.get("max_attempts", 1)),
+            enable_graph_attempt=int(req.get("enable_graph_attempt", 1)))
     return _plan_outcome(planner, result)
 def _passive_joint_mask(planner, active_index, passive_indices):
     """Joints that belong to a passive frame and not to the active one."""
@@ -526,7 +670,8 @@ def _run_ordered_waypoints(planner, start_state, layout, req):
         waypoint_kwargs["goal_state"] = start_state
         waypoint_kwargs["seed_hold_mask"] = hold_mask.bool()
     try:
-        result = planner.plan_pose_waypoints(goal, start_state, **waypoint_kwargs)
+        with _request_bounds(planner, req):
+            result = planner.plan_pose_waypoints(goal, start_state, **waypoint_kwargs)
     finally:
         _restore_passive_hold(hold_saved)
     return _plan_outcome(planner, result)
@@ -674,7 +819,8 @@ def plan_pose(handle: int, req) -> dict:
         plan_kwargs["goal_state"] = start_state
         plan_kwargs["seed_hold_mask"] = hold_mask.bool()
     try:
-        result = planner.plan_pose(goal, start_state, **plan_kwargs)
+        with _request_bounds(planner, req):
+            result = planner.plan_pose(goal, start_state, **plan_kwargs)
     finally:
         _restore_passive_hold(hold_saved)
         if per_tool_criteria:

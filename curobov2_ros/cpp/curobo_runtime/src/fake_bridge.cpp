@@ -431,7 +431,7 @@ int FakeBridge::clear_voxel_region(
 }
 
 void FakeBridge::depth_integrate(
-  RobotHandle, const TensorF32 &, const TensorF32 &, const std::array<double, 7> &)
+  RobotHandle, int, const TensorF32 &, const TensorF32 &, const std::array<double, 7> &)
 {
   std::lock_guard<std::mutex> lk(mutex_);
   depth_integrates_ += 1;

@@ -96,8 +96,8 @@ public:
     RobotHandle handle, const std::array<double, 3> & bounds_min,
     const std::array<double, 3> & bounds_max) override;
   void depth_integrate(
-    RobotHandle handle, const TensorF32 & depth, const TensorF32 & intrinsics,
-    const std::array<double, 7> & camera_pose) override;
+    RobotHandle handle, int camera_index, const TensorF32 & depth,
+    const TensorF32 & intrinsics, const std::array<double, 7> & camera_pose) override;
   void lidar_integrate(
     RobotHandle handle, const TensorF32 & range_image, const TensorF32 & poses,
     const TensorF32 & valid_range, const TensorF32 & elevation_range) override;

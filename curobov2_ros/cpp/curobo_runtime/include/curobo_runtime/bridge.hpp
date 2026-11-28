@@ -145,6 +145,15 @@ struct PlanRequest
   // PORT: TrajectoryGoal.cartesian_* (MTC CartesianPath properties).
   double cartesian_step_size = 0.0;
   double cartesian_precision = 0.0;
+  //: Adapter-narrowed cspace position bounds, in cspace order.
+  //: `bound_narrowed[j] != 0` means joint j must stay inside
+  //: [bound_lower[j], bound_upper[j]]. Empty = model bounds only. Both
+  //: runtimes write them into the solver's own position limits (the optimizer
+  //: must know the window, not just the server after the fact) and reject a
+  //: returned path that leaves them.
+  std::vector<double> bound_lower;
+  std::vector<double> bound_upper;
+  std::vector<std::uint8_t> bound_narrowed;
 };
 
 // PORT: robot_description.load_robot_description (the descriptor that selects
@@ -609,6 +618,12 @@ public:
   virtual void set_esdf_pose(
     RobotHandle /*handle*/, const std::array<double, 3> & /*position*/,
     const std::array<double, 4> & /*quaternion_wxyz*/) {}
+  // Move the native mapper's integration box centre (in the mapper frame)
+  // without clearing the TSDF: stored voxels are shifted by whole blocks so
+  // they keep their world position. The ESDF grid pose follows the new centre.
+  // Default: no-op for backends that cannot preserve the map.
+  virtual void set_mapper_center(
+    RobotHandle /*handle*/, const std::array<double, 3> & /*center*/) {}
   // Ensure the trajopt solver's CUDA graphs were captured for `mode`
   // ("pose"/"cspace"). cuRobo reuses one captured graph set across BOTH solve
   // modes; a pose<->cspace switch changes the goal-buffer structure under it and
@@ -620,17 +635,22 @@ public:
   // (mapper only; analytic scene primitives stay out of the grid), row-major
   // uint8.
   virtual VoxelGrid voxel_grid(RobotHandle handle) = 0;
-  // PORT: obstacle_manager.clear_dynamic_voxels - clear the TSDF over the full
-  // mapper extent; returns the changed count.
+  // PORT: obstacle_manager.clear_dynamic_voxels - clear the DYNAMIC TSDF over
+  // the full mapper extent; returns the changed block count. Matches Python
+  // Mapper.clear_region(): dynamic TSDF/RGB/features are cleared in place, the
+  // block allocation and the static channel survive. Use a full mapper reset
+  // (not exposed here) to forget the map entirely. NOTE: production LiDAR and
+  // camera frames are both dynamic, so this still removes them.
   virtual int clear_voxel_map(RobotHandle handle) = 0;
   // PORT: obstacle_manager.clear_voxel_region - clear within a world AABB.
   virtual int clear_voxel_region(
     RobotHandle handle, const std::array<double, 3> & bounds_min,
     const std::array<double, 3> & bounds_max) = 0;
   // PORT: cameras/camera_depth_map_strategy._integrate_once - depth -> Mapper.
+  // `camera_index` selects the mapper's camera slot (0..num_cameras-1).
   virtual void depth_integrate(
-    RobotHandle handle, const TensorF32 & depth, const TensorF32 & intrinsics,
-    const std::array<double, 7> & camera_pose) = 0;
+    RobotHandle handle, int camera_index, const TensorF32 & depth,
+    const TensorF32 & intrinsics, const std::array<double, 7> & camera_pose) = 0;
   // PORT: lasers/laser_context._build_and_integrate - one batched LidarObservation.
   // range_image: [N,H,W]; poses: [N,7]; valid_range: [N,2]; elevation_range: [N,2].
   virtual void lidar_integrate(

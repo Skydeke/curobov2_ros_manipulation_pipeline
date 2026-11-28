@@ -58,6 +58,10 @@ private:
     std::uint32_t h, std::uint32_t w, const std::array<double, 9> & k,
     const std::array<double, 7> & cam_pose, const std::string & cloud_frame,
     const builtin_interfaces::msg::Time & stamp);
+  void publish_masked_pointcloud(
+    const std::vector<float> & masked, std::uint32_t h, std::uint32_t w,
+    const std::array<double, 9> & k, const std::string & cloud_frame,
+    const builtin_interfaces::msg::Time & stamp);
   void publish_masked(
     const std::vector<float> & masked, std::uint32_t h, std::uint32_t w,
     const std::string & encoding, const builtin_interfaces::msg::Time & stamp);
@@ -72,6 +76,8 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr publisher_;
   // PORT: _debug_topic -> robot_pointcloud_debug (the masked-OUT points).
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr robot_pointcloud_pub_;
+  // Masked scene cloud (robot removed) for downstream perception (GPD).
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr masked_pointcloud_pub_;
 };
 
 }  // namespace curobo_core

@@ -51,6 +51,20 @@ void DeviceBuffer::upload(
   cuda_check("cudaMemcpy", cudaMemcpy(data_, source, bytes, kind));
 }
 
+void DeviceBuffer::upload_at(
+  std::size_t offset, const void * source, std::size_t bytes, cudaMemcpyKind kind)
+{
+  if (bytes == 0) {
+    return;
+  }
+  if (data_ == nullptr || offset > bytes_ || bytes > bytes_ - offset) {
+    throw std::out_of_range("device buffer upload exceeds its allocation");
+  }
+  cuda_check(
+    "cudaMemcpy",
+    cudaMemcpy(static_cast<char *>(data_) + offset, source, bytes, kind));
+}
+
 void DeviceBuffer::download(void * destination, std::size_t bytes) const
 {
   if (bytes == 0) {

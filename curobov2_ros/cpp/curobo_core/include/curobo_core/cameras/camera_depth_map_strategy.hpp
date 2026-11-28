@@ -40,7 +40,7 @@ public:
     rclcpp::CallbackGroup::SharedPtr callback_group = nullptr,
     curobo_runtime::GpuLane * lane = nullptr,
     int mapper_image_width = 0, int mapper_image_height = 0,
-    double max_update_rate_hz = 0.0);
+    double max_update_rate_hz = 0.0, int camera_index = 0);
   ~DepthMapCameraStrategy() override;
 
   // PORT: callback_depth_map
@@ -65,6 +65,7 @@ private:
   // (H, W) differs is resampled (and its intrinsics scaled) before integration.
   int mapper_image_width_ = 0;
   int mapper_image_height_ = 0;
+  int camera_index_ = 0;
 
   std::deque<std::pair<curobo_runtime::TensorF32, Pose7d>> queue_;
   std::mutex queue_mutex_;

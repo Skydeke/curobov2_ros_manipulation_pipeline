@@ -487,6 +487,53 @@ void TrajectoryActionServer::handle_goal_impl(const std::shared_ptr<GoalHandle> 
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
+    // The controllers reported SUCCESS. That only means each one met its own
+    // tolerance - not that the robot is where the plan put it. For a whole-body
+    // plan the arm's joint path is only valid at the PLANNED base pose, so a
+    // base left short of its goal would make the next segment start from a pose
+    // the plan never collision-checked. Verify the endpoint against the
+    // measured state and fail closed instead of silently continuing.
+    //
+    // The joint-state stream lags the action result, so poll for a short,
+    // bounded settle window and accept as soon as the endpoint agrees.
+    const double endpoint_tolerance =
+      node_->has_parameter("execution_endpoint_tolerance") ?
+      node_->get_parameter("execution_endpoint_tolerance").as_double() : 0.05;
+    const double settle_s =
+      node_->has_parameter("execution_endpoint_settle_s") ?
+      node_->get_parameter("execution_endpoint_settle_s").as_double() : 0.5;
+    if (endpoint_tolerance > 0.0 && !positions.empty()) {
+      const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(std::max(0.0, settle_s)));
+      curobo_core::EndpointCheck check;
+      do {
+        const std::vector<double> measured_now = robot_context_->get_joint_pose();
+        const std::vector<std::string> measured_names_now =
+          robot_context_->get_joint_name();
+        check = curobo_core::endpoint_deviation(
+          names, positions.back(), measured_names_now, measured_now,
+          continuous_joint_names_, endpoint_tolerance);
+        if (check.ok || std::chrono::steady_clock::now() >= deadline) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      } while (rclcpp::ok());
+      if (!check.ok) {
+        result->result.success = false;
+        result->result.message =
+          "Execution finished off-target: joint '" + check.joint + "' is " +
+          std::to_string(check.error) + " rad from the planned endpoint (limit " +
+          std::to_string(endpoint_tolerance) +
+          "). The arm/base did not reach the replayed trajectory; refusing to "
+          "report success.";
+        RCLCPP_ERROR(node_->get_logger(), "%s", result->result.message.c_str());
+        robot_context_->stop_robot();
+        goal_handle->abort(result);
+        return;
+      }
+    }
+
     result->result.success = true;
     result->result.message = "Execution completed";
     goal_handle->succeed(result);

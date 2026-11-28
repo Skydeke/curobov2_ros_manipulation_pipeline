@@ -825,6 +825,13 @@ py::dict plan_request_to_dict(const PlanRequest & request)
   out["final_orientation_tolerance"] = request.final_orientation_tolerance;
   out["track_orientation"] = request.track_orientation;
   out["outer_iterations"] = request.outer_iterations;
+  // Adapter-narrowed cspace bounds (base workspace). The Python runtime writes
+  // them into the planner's position limits for this solve.
+  if (!request.bound_narrowed.empty()) {
+    out["bound_lower"] = request.bound_lower;
+    out["bound_upper"] = request.bound_upper;
+    out["bound_narrowed"] = request.bound_narrowed;
+  }
   return out;
 }
 }  // namespace
@@ -1014,8 +1021,8 @@ int PyBridge::clear_voxel_region(
 
 // PORT: cameras/camera_depth_map_strategy._integrate_once
 void PyBridge::depth_integrate(
-  RobotHandle handle, const TensorF32 & depth, const TensorF32 & intrinsics,
-  const std::array<double, 7> & camera_pose)
+  RobotHandle handle, int /*camera_index*/, const TensorF32 & depth,
+  const TensorF32 & intrinsics, const std::array<double, 7> & camera_pose)
 {
   py::gil_scoped_acquire gil;
   try {

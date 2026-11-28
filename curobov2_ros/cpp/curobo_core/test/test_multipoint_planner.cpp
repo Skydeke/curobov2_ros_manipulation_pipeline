@@ -25,10 +25,8 @@ public:
     out.success = true;
     out.feasible = true;
     out.status = "success";
-    out.positions.shape = {2, static_cast<std::int64_t>(request.start.size())};
+    out.positions.shape = {1, static_cast<std::int64_t>(request.start.size())};
     out.positions.data = request.start;
-    out.positions.data.insert(
-      out.positions.data.end(), request.start.begin(), request.start.end());
     return out;
   }
 
@@ -104,6 +102,21 @@ TEST(MultipointPlanner, ForwardsTheOrderedPathToTheBridge)
   EXPECT_DOUBLE_EQ(bridge.last_request.final_orientation_tolerance, 0.03);
   EXPECT_FALSE(bridge.last_request.track_orientation);
   EXPECT_EQ(bridge.last_request.outer_iterations, 7);
+}
+
+TEST(MultipointPlanner, ForwardsTheRequestedToleranceUnchanged)
+{
+  CapturingBridge bridge;
+  curobo_core::MultipointPlanner planner(&bridge, 1, {"j1", "j2", "j3"});
+
+  auto request = waypoint_request();
+  request.path_position_tolerance = 0.002;
+  request.final_position_tolerance = 0.001;
+
+  const auto result = planner.plan(request);
+  EXPECT_TRUE(result.success);
+  EXPECT_DOUBLE_EQ(bridge.last_request.path_position_tolerance, 0.002);
+  EXPECT_DOUBLE_EQ(bridge.last_request.final_position_tolerance, 0.001);
 }
 
 TEST(MultipointPlanner, RefusesRequestsWithoutAnOrderedPath)

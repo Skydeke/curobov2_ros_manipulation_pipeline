@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<!--
+  Planning extension points exported by curobov2_ros.
+
+  Each class below is a no-op default. Enable one by listing its class name in
+  the matching node parameter:
+    rollout_cost_plugins               (RolloutCostPlugin)
+    optimization_problem_plugins       (OptimizationProblemPlugin)
+    trajectory_post_processor_plugins  (TrajectoryPostProcessor)
+
+  Real plugins live in their own packages and export their XML against this
+  package (pluginlib_export_plugin_description_file(curobov2_ros ...)).
+  pluginlib parses <library> as the DOCUMENT ROOT: do not wrap it.
+-->
+<library path="curobo_core">
+  <class name="curobo_core/NoOpRolloutCost"
+         type="curobo_core::planning::NoOpRolloutCost"
+         base_class_type="curobo_core::planning::RolloutCostPlugin">
+    <description>
+      Default rollout cost plugin: accepts every rollout and adds no terms.
+    </description>
+  </class>
+  <class name="curobo_core/NoOpOptimizationProblem"
+         type="curobo_core::planning::NoOpOptimizationProblem"
+         base_class_type="curobo_core::planning::OptimizationProblemPlugin">
+    <description>
+      Default optimization problem plugin: leaves the request unchanged.
+    </description>
+  </class>
+  <class name="curobo_core/NoOpTrajectoryPostProcessor"
+         type="curobo_core::planning::NoOpTrajectoryPostProcessor"
+         base_class_type="curobo_core::planning::TrajectoryPostProcessor">
+    <description>
+      Default trajectory post processor: leaves the trajectory unchanged.
+    </description>
+  </class>
+</library>

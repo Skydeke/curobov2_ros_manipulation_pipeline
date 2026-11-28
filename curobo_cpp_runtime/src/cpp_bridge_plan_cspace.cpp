@@ -25,6 +25,7 @@ curobo_runtime::PlanOutcome CppBridge::Impl::plan_cspace_impl(
   const curobo_runtime::PlanRequest & request)
 {
   ensure_planner("plan_cspace");
+  ScopedPositionBounds bounds_guard(this, request);
   const int dof_count = dof();
   if (static_cast<int>(request.start.size()) != dof_count) {
     fail("plan_cspace", "start has " + std::to_string(request.start.size()) +
@@ -143,6 +144,12 @@ curobo_runtime::PlanOutcome CppBridge::Impl::plan_cspace_impl(
   outcome.candidates_generated = 1;
   outcome.candidates_solved = outcome.success ? 1 : 0;
   outcome.waypoints_planned = 1;
+  if (outcome.success && !respects_position_bounds(outcome, request)) {
+    outcome.success = false;
+    outcome.feasible = false;
+    outcome.status = "plan leaves the requested base window";
+    outcome.candidates_solved = 0;
+  }
   return outcome;
 }
 

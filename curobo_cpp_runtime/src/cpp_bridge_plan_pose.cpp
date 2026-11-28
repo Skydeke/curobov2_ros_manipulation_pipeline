@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpp_bridge_impl.hpp"
 
+#include <algorithm>
+#include <limits>
+#include <vector>
+
 namespace curobo_cpp_runtime
 {
 
@@ -8,6 +12,7 @@ curobo_runtime::PlanOutcome CppBridge::Impl::plan_pose_impl(
   const curobo_runtime::PlanRequest & request)
 {
   ensure_planner("plan_pose");
+  ScopedPositionBounds bounds_guard(this, request);
   const int dof_count = dof();
   const int tools = num_tools();
   if (static_cast<int>(request.start.size()) != dof_count) {
@@ -290,6 +295,10 @@ curobo_runtime::PlanOutcome CppBridge::Impl::plan_pose_impl(
     outcome.candidates_generated = static_cast<std::uint32_t>(candidates.size());
     outcome.candidates_solved = 1;
     outcome.waypoints_planned = 1;
+    if (!respects_position_bounds(outcome, request)) {
+      last_status = "candidate leaves the requested base window";
+      continue;
+    }
     if (!have_best || cost < best_cost) {
       best = std::move(outcome);
       best_cost = cost;
@@ -313,6 +322,7 @@ curobo_runtime::PlanOutcome CppBridge::Impl::plan_waypoints_impl(
   const curobo_runtime::PlanRequest & request, const OrderedWaypoints & waypoints)
 {
   ensure_planner("plan_pose");
+  ScopedPositionBounds bounds_guard(this, request);
   const int dof_count = dof();
   const int tools = num_tools();
   if (static_cast<int>(request.start.size()) != dof_count) {
@@ -563,6 +573,13 @@ curobo_runtime::PlanOutcome CppBridge::Impl::plan_waypoints_impl(
   outcome.waypoints_planned = static_cast<std::uint32_t>(waypoints.count);
   outcome.waypoint_status.assign(
     static_cast<std::size_t>(waypoints.count), outcome.success ? 1 : 0);
+  if (outcome.success && !respects_position_bounds(outcome, request)) {
+    outcome.success = false;
+    outcome.feasible = false;
+    outcome.status = "plan leaves the requested base window";
+    outcome.candidates_solved = 0;
+    std::fill(outcome.waypoint_status.begin(), outcome.waypoint_status.end(), 0);
+  }
   return outcome;
 }
 
@@ -593,5 +610,83 @@ curobo_runtime::PlanOutcome CppBridge::plan_pose(
   // planner is only the fallback for a missing native artifact (handled at
   // the top of this function), never a runtime recompile path.
   return impl_->plan_pose_impl(request);
+}
+
+CppBridge::Impl::ScopedPositionBounds::ScopedPositionBounds(
+  Impl * owner, const curobo_runtime::PlanRequest & request)
+: impl(owner)
+{
+  if (impl == nullptr || impl->planner == nullptr || request.bound_narrowed.empty()) {
+    return;
+  }
+  const int dof_count = impl->dof();
+  if (dof_count <= 0) {
+    return;
+  }
+  const std::size_t count = static_cast<std::size_t>(dof_count);
+  const std::size_t limit = std::min(
+    count,
+    std::min(
+      request.bound_narrowed.size(),
+      std::min(request.bound_lower.size(), request.bound_upper.size())));
+  std::vector<float> lower(count, 0.0F);
+  std::vector<float> upper(count, 0.0F);
+  std::vector<std::uint8_t> narrowed(count, 0);
+  bool any_narrowed = false;
+  for (std::size_t i = 0; i < limit; ++i) {
+    if (request.bound_narrowed[i] == 0) {
+      continue;
+    }
+    lower[i] = static_cast<float>(request.bound_lower[i]);
+    upper[i] = static_cast<float>(request.bound_upper[i]);
+    narrowed[i] = 1;
+    any_narrowed = true;
+  }
+  if (!any_narrowed) {
+    return;
+  }
+  impl->planner->set_position_bounds(lower.data(), upper.data(), narrowed.data());
+  active = true;
+}
+
+CppBridge::Impl::ScopedPositionBounds::~ScopedPositionBounds()
+{
+  if (active && impl != nullptr && impl->planner != nullptr) {
+    impl->planner->clear_position_bounds();
+  }
+}
+
+bool CppBridge::Impl::respects_position_bounds(
+  const curobo_runtime::PlanOutcome & outcome,
+  const curobo_runtime::PlanRequest & request) const
+{
+  if (request.bound_narrowed.empty() || outcome.positions.data.empty()) {
+    return true;
+  }
+  const std::size_t dof_count = static_cast<std::size_t>(dof());
+  if (dof_count == 0 || outcome.positions.data.size() % dof_count != 0) {
+    return false;
+  }
+  const std::size_t limit = std::min(
+    dof_count,
+    std::min(
+      request.bound_narrowed.size(),
+      std::min(request.bound_lower.size(), request.bound_upper.size())));
+  const std::size_t samples = outcome.positions.data.size() / dof_count;
+  constexpr float kTolerance = 1.0e-4F;
+  for (std::size_t j = 0; j < limit; ++j) {
+    if (request.bound_narrowed[j] == 0) {
+      continue;
+    }
+    const float lower = static_cast<float>(request.bound_lower[j]) - kTolerance;
+    const float upper = static_cast<float>(request.bound_upper[j]) + kTolerance;
+    for (std::size_t s = 0; s < samples; ++s) {
+      const float value = outcome.positions.data[s * dof_count + j];
+      if (!(value >= lower && value <= upper)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 }  // namespace curobo_cpp_runtime

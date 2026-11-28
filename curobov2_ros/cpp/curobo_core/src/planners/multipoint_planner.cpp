@@ -45,9 +45,8 @@ PlannerResult MultipointPlanner::plan(const curobo_runtime::PlanRequest & reques
     return result;
   }
 
-  // Same bridge call as ClassicPlanner::_plan_trajectory; the bridge's
-  // curobo_python_runtime.planning.plan_pose dispatches to plan_pose_waypoints because
-  // the ordered fields are present.
+  // The bridge dispatches the ordered fields to MotionPlanner::plan_pose_waypoints,
+  // which applies the request's path/final tolerances itself.
   result = ClassicPlanner::plan(request);
   result.planner_type = "multipoint";
   return result;

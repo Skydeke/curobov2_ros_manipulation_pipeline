@@ -79,19 +79,33 @@ bool AdapterChain::adapt(
   const std::vector<float> & start,
   const std::function<std::vector<geometry_msgs::msg::Pose>(
     const std::vector<geometry_msgs::msg::Pose> &, const std::string &)> & pose_resolver,
-  std::string & error)
+  std::string & error,
+  RequestBounds & bounds)
 {
+  bounds = RequestBounds{};
+  if (adapters_.empty()) {
+    error.clear();
+    return true;
+  }
+  // Bounds are by value here so an adapter can narrow them; the model limits
+  // stay untouched for every later request.
   RequestContext context{
-    goal, joint_names_, lower_, upper_, continuous_, start, pose_resolver, ""};
+    goal, joint_names_, lower_, upper_,
+    std::vector<std::uint8_t>(joint_names_.size(), 0),
+    continuous_, start, pose_resolver, ""};
   for (auto & adapter : adapters_) {
     context.error.clear();
     if (!adapter->adapt(context)) {
       error = context.error.empty() ?
         ("planning request adapter '" + adapter->getDescription() + "' rejected the request") :
         context.error;
+      bounds = RequestBounds{};
       return false;
     }
   }
+  bounds.lower = context.lower;
+  bounds.upper = context.upper;
+  bounds.narrowed = context.narrowed;
   error.clear();
   return true;
 }

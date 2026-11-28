@@ -66,6 +66,7 @@ def depth_integrate(handle: int, depth, intrinsics, camera_pose) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     dcfg = DeviceCfg(device=device, dtype=torch.float32)
     mapper = _mapper(entry)
+    _apply_time_decay(entry)
 
     depth_t = torch.from_numpy(np.asarray(depth, dtype=np.float32)).to(
         device=device, dtype=torch.float32)
@@ -94,6 +95,7 @@ def lidar_integrate(handle, range_image, poses, valid_range, elevation_range) ->
     device = torch.device("cuda", torch.cuda.current_device())
     _ = DeviceCfg(device=device, dtype=torch.float32)
     mapper = _mapper(entry)
+    _apply_time_decay(entry)
 
     range_np = np.asarray(range_image, dtype=np.float32)
     n = int(range_np.shape[0])
@@ -300,4 +302,4 @@ def robot_segment(handle, depth, intrinsics, cam_pose, q, masks_json):
 
 from .runtime import _REGISTRY
 from .scene import _to_scene
-from .mapper import _mapper, voxel_grid
+from .mapper import _apply_time_decay, _mapper, voxel_grid

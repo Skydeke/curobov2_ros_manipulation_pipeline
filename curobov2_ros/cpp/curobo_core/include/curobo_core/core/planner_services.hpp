@@ -21,6 +21,9 @@
 #include "curobov2_ros_interfaces/srv/trajectory_generation_batch.hpp"
 #include "curobo_core/adapters/adapter_chain.hpp"
 #include "curobo_core/planners/planner_factory.hpp"
+#include "curobo_core/planning/optimization_problem_chain.hpp"
+#include "curobo_core/planning/rollout_cost_chain.hpp"
+#include "curobo_core/planning/trajectory_post_processor_chain.hpp"
 #include "curobo_runtime/bridge.hpp"
 
 namespace curobo_core
@@ -111,16 +114,28 @@ private:
 
   // Shared single-problem solve + result assembly (used by the single and batch
   // surfaces; PORT: unified_planner._plan_trajectory_goal / _rollup_stats).
+  // `bounds` carries any request bounds an adapter narrowed; a trajectory that
+  // leaves them is rejected (see AdapterChain::RequestBounds).
   void fill_result(
     TrajectoryPlanner * planner, const curobov2_ros_interfaces::msg::TrajectoryGoal & goal,
-    curobov2_ros_interfaces::msg::TrajectoryResult & out);
+    curobov2_ros_interfaces::msg::TrajectoryResult & out,
+    const adapters::AdapterChain::RequestBounds & bounds = {});
   curobo_runtime::PlanRequest build_request(
     const curobov2_ros_interfaces::msg::TrajectoryGoal & goal) const;
 
   // Run the configured request-adapter chain on a mutable goal. Returns false
-  // with `error` set when an adapter rejects the request.
+  // with `error` set when an adapter rejects the request. `bounds` receives the
+  // (possibly narrowed) request bounds the plan must respect.
   bool adapt_goal(
-    curobov2_ros_interfaces::msg::TrajectoryGoal & goal, std::string & error);
+    curobov2_ros_interfaces::msg::TrajectoryGoal & goal, std::string & error,
+    adapters::AdapterChain::RequestBounds * bounds = nullptr);
+
+  // Fail-closed validation of a planned trajectory against the narrowed request
+  // bounds. Returns an empty string when the plan is inside every bound.
+  std::string check_request_bounds(
+    const std::vector<std::string> & names,
+    const std::vector<std::vector<double>> & rows,
+    const adapters::AdapterChain::RequestBounds & bounds) const;
 
   // PORT: gpu_lanes.py:GpuLane._run_job's fatal path. `fill_result` catches the
   // planner exception and returns it as a service result string, so a CUDA fatal
@@ -139,7 +154,10 @@ private:
   //     window,
   //   * record that shift in `request.window_shift` so fill_result can subtract
   //     it from every planned point (a constant shift preserves the path).
-  // Bounded joints are never touched. Fails closed if a window is too narrow.
+  // Bounded joints are left untouched UNLESS the encoder reports them on a
+  // 2*pi-shifted branch outside their limits; then the one whole-turn lift that
+  // lands inside the limits is applied (same physical pose) and the target is
+  // moved by shortest path. Fails closed if a continuous window is too narrow.
   bool prepare_continuous_joints(curobo_runtime::PlanRequest & request) const;
 
   // PORT: joint_order.resolve_start_pose (name reorder, positional fallback).
@@ -168,6 +186,11 @@ private:
   RobotContext * robot_context_ = nullptr;
   PlannerManager manager_;
   std::unique_ptr<adapters::AdapterChain> request_adapters_;
+  // Optional pluginlib extension points. They are initialized before the first
+  // plan; a plugin that cannot load is skipped and never prevents planning.
+  std::unique_ptr<planning::OptimizationProblemChain> optimization_problems_;
+  std::unique_ptr<planning::RolloutCostChain> rollout_costs_;
+  std::unique_ptr<planning::TrajectoryPostProcessorChain> trajectory_post_processors_;
 
   rclcpp::Service<curobov2_ros_interfaces::srv::SetPlanner>::SharedPtr set_planner_srv_;
   rclcpp::Service<curobov2_ros_interfaces::srv::GetPlanners>::SharedPtr get_planners_srv_;

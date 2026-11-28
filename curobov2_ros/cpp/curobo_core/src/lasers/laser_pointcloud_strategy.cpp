@@ -24,8 +24,10 @@ PointCloudLaserStrategy::PointCloudLaserStrategy(
   if (callback_group) {
     options.callback_group = callback_group;
   }
+  // Sensor-data QoS (best_effort), compatible with best_effort publishers
+  // (the Hokuyo merger / robot_self_filter) as well as reliable ones.
   subscription_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
-    topic_, 1,
+    topic_, rclcpp::SensorDataQoS(),
     std::bind(
       &PointCloudLaserStrategy::callback_pointcloud, this, std::placeholders::_1), options);
   worker_ = std::thread(&PointCloudLaserStrategy::integrate_loop, this);

@@ -265,7 +265,12 @@ class TaskExecutor(_ExecutorSerializationMixin):
             if cancel_event is not None and cancel_event.is_set():
                 break
             for kind, payload in leaf.scene_ops or []:
-                self._apply_op(kind, payload)
+                # Fit the attach at this leaf's start state, not at the
+                # measured pose, or the payload is pinned to the wrong flange.
+                self._apply_op(
+                    kind, payload,
+                    joint_state=getattr(
+                        getattr(leaf, "start", None), "joint_state", None))
             if getattr(leaf, "gripper_command", None):
                 if progress_callback is not None:
                     progress_callback(getattr(leaf.stage, "name", ""))
@@ -287,7 +292,7 @@ class TaskExecutor(_ExecutorSerializationMixin):
             results.append(result)
         return results
 
-    def _apply_op(self, kind: str, payload) -> None:
+    def _apply_op(self, kind: str, payload, joint_state=None) -> None:
         key = (kind, payload.name if kind == "add" else payload)
         if key in self._applied_ops:
             return
@@ -308,7 +313,7 @@ class TaskExecutor(_ExecutorSerializationMixin):
             # The payload IS the object name. Two arms' attaches are two
             # distinct keys in _applied_ops, so the second does not overwrite
             # the first (the bridge tracks one payload per attach link).
-            self.robot.attach_object(payload)
+            self.robot.attach_object(payload, joint_state=joint_state)
         elif kind == "detach":
             # Named detach releases exactly that object where the adapter
             # supports it; the Trigger-based ROS adapter falls back to

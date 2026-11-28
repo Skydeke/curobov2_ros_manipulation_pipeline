@@ -130,6 +130,10 @@ void CppBridge::attach_object(
 std::string CppBridge::detach_object(curobo_runtime::RobotHandle)
 {
   std::lock_guard<std::mutex> lock(impl_->mutex);
+  // The contract is that every method names itself when the bridge has not
+  // been initialized, exactly like attach_object(). A silent empty return
+  // would hide a lifecycle bug from the caller.
+  impl_->require_initialized("detach_object");
   if (impl_->attached_objects.empty()) {
     return {};
   }

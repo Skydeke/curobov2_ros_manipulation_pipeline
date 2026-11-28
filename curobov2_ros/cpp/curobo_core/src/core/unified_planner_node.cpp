@@ -68,6 +68,11 @@ void UnifiedPlannerNode::declare_parameters() {
   declare_parameter<double>("voxel_size", 0.05);
   declare_parameter<std::vector<double>>("mapper_extent_xyz", {2.0, 2.0, 2.0});
   declare_parameter<std::vector<double>>("mapper_grid_center", {0.0, 0.0, 0.0});
+  // "fixed": place the mapper box once (episode anchor) and never translate
+  // stored voxels while the base moves inside it. "follow": translate the
+  // stored blocks with the chassis (navigation only; opt-in because stale
+  // voxels must not move under a grasp). Default matches grasp planning.
+  declare_parameter<std::string>("mapper_anchor_mode", "fixed");
   // PORT: obstacle_manager source defaults. 0 = AUTO: the CameraSystemManager
   // probes the configured cameras' camera_info topics and sizes the Mapper to
   // the LARGEST resolution any of them reports (the depth strategies resample
@@ -90,6 +95,14 @@ void UnifiedPlannerNode::declare_parameters() {
   // it instead of silently retargeting. Same name and meaning as MoveIt's
   // planning-pipeline parameter.
   declare_parameter<double>("start_state_max_bounds_error", 0.1);
+  // Plan/execute invariant: after a replayed trajectory reports SUCCESS, the
+  // measured joints must be this close to its last waypoint. A controller can
+  // satisfy its own tolerance while the robot is short of the plan's goal (a
+  // base that could not reach its pose), and the next segment would then start
+  // from a configuration the plan never collision-checked. Set 0 to disable.
+  declare_parameter<double>("execution_endpoint_tolerance", 0.05);
+  declare_parameter<double>("execution_endpoint_settle_s", 0.5);
+
   declare_parameter<double>("mpc_step_dt", 0.03);
   declare_parameter<int>("mpc_horizon_steps", 30);
   declare_parameter<int>("mpc_warm_start_iters", 5);
@@ -231,12 +244,14 @@ void UnifiedPlannerNode::setup() {
   base_link_ = get_parameter("base_link").as_string();
 
   // mapper_frame: the frame the depth is integrated in and the frame the
-  // Mapper's grid box is expressed in. Defaults to the planning base, where
-  // the grid is a fixed world box around a fixed robot. A mobile manipulator
-  // whose cspace root is odom sets this to the moving chassis (`base_link`):
-  // `mapper_grid_center` is then a constant robot-relative offset, the grid
-  // rides the robot, and each ESDF refresh places it in the planner base with
-  // the chassis pose (IBridge::set_esdf_pose).
+  // Mapper's grid box is expressed in. Defaults to the planning base: the box
+  // is a world-fixed, axis-aligned region anchored once per episode
+  // (`mapper_anchor_mode="fixed"`); the opt-in "follow" mode translates it
+  // with the chassis in whole TSDF blocks so old voxels keep their world
+  // position. Setting it to the moving chassis keeps the box around the robot,
+  // but each ESDF refresh re-places it in the planner base
+  // (IBridge::set_esdf_pose), which drags already integrated voxels along with
+  // the base and smears the map.
   if (!has_parameter("mapper_frame")) {
     declare_parameter<std::string>("mapper_frame", base_link_);
   }
@@ -250,6 +265,27 @@ void UnifiedPlannerNode::setup() {
       "Mapper frame '%s' (planner base '%s'): the ESDF grid follows the robot "
       "and is re-placed in the planner base on every refresh.",
       mapper_frame_.c_str(), base_link_.c_str());
+  }
+  // World-fixed mapper box: when depth is integrated in the planner base the
+  // grid centre is anchored there instead of riding the robot. The frame whose
+  // pose supplies that anchor is the robot chassis (`base_link` of the URDF,
+  // not this node's `base_link` parameter, which is the planning root).
+  if (!has_parameter("mapper_anchor_frame")) {
+    declare_parameter<std::string>("mapper_anchor_frame", "");
+  }
+  mapper_anchor_frame_ = get_parameter("mapper_anchor_frame").as_string();
+  if (mapper_frame_ == base_link_ || mapper_frame_.empty()) {
+    if (mapper_anchor_frame_.empty()) {
+      RCLCPP_INFO(
+        get_logger(),
+        "World-fixed mapper box: no 'mapper_anchor_frame'; the box stays at "
+        "mapper_grid_center as authored.");
+    } else {
+      RCLCPP_INFO(
+        get_logger(),
+        "World-fixed mapper box: anchored on '%s' in '%s'.",
+        mapper_anchor_frame_.c_str(), base_link_.c_str());
+    }
   }
 
   // control_strategy: descriptor default unless overridden at launch.
@@ -428,16 +464,40 @@ void UnifiedPlannerNode::setup() {
   config_services_->set_integration_frame_provider(
       [this]() { return integration_frame(); });
   obstacle_manager_ = std::make_unique<ObstacleManager>(bridge_, handle_);
-  // Place the perception ESDF grid in the planner base frame. When the mapper
-  // integrates in that same frame this resolves to the identity; with
-  // mapper_frame != base_link (mobile base) it carries the moving chassis pose,
-  // so the box stays around the robot while the solvers plan in the fixed root.
+  // Place the perception ESDF grid in the planner base frame. World-fixed mode
+  // (mapper_frame == planner base): identity pose. Its centre is an episode
+  // anchor placed once by anchor_mapper_box(); mapper_anchor_mode="follow"
+  // additionally translates the stored TSDF blocks with the chassis (navigation
+  // only). Moving-frame mode: the provider carries the chassis pose so the box
+  // stays around the robot (and drags old voxels with it).
   obstacle_manager_->set_esdf_frame_pose_provider(
     [this](
       std::array<double, 3> & position, std::array<double, 4> & quaternion) {
       position = {0.0, 0.0, 0.0};
       quaternion = {1.0, 0.0, 0.0, 0.0};
       if (mapper_frame_ == base_link_ || mapper_frame_.empty()) {
+        // World-fixed box: depth is integrated in the planner base, so the ESDF
+        // pose is the identity and the box is a FIXED region of the world. Its
+        // centre is a robot-relative offset (mapper_grid_center) anchored once
+        // on the chassis pose; otherwise it would sit at the odom origin, and
+        // re-placing it on every refresh (the moving-frame mode) would drag old
+        // voxels along with the base and smear the map.
+        if (!mapper_anchor_frame_.empty() && mapper_anchor_frame_ != base_link_ &&
+          tf_buffer_ != nullptr)
+        {
+          try {
+            const auto tf =
+              get_transform(*tf_buffer_, base_link_, mapper_anchor_frame_, 0.02);
+            anchor_mapper_box(
+              tf.transform.translation.x, tf.transform.translation.y);
+          } catch (const std::exception & e) {
+            RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 5000,
+              "Cannot anchor the mapper box on '%s' yet (%s); it stays where it "
+              "was (depth is still integrated in '%s').",
+              mapper_anchor_frame_.c_str(), e.what(), mapper_frame_.c_str());
+          }
+        }
         return true;
       }
       if (tf_buffer_ == nullptr) {
@@ -565,14 +625,15 @@ void UnifiedPlannerNode::setup() {
     mapper_image_w_ = mapper_w;
     mapper_image_h_ = mapper_h;
     mapper_decay_ = decay;
-    // Depth is integrated around the robot base: `mapper_grid_center` is
-    // base-relative, so the Mapper box always sits in front of the robot and
-    // the voxels ride with it. See integration_frame() in camera_cfg.cpp.
+    // Depth is integrated in the mapper frame. With the default (the planner
+    // base) the ESDF box is a fixed world region, anchored once by
+    // anchor_mapper_box(); see integration_frame() in camera_cfg.cpp.
     configure_mapper_from_params();
     RCLCPP_INFO(get_logger(),
-                "Mapper configured: %dx%d, decay_factor=%.6f (half_life=%.2fs, "
-                "total_frame_rate=%.1fHz)",
-                mapper_w, mapper_h, decay, half_life, total_rate);
+                "Mapper configured: %dx%d, decay half-life=%.2fs (python applies "
+                "it from elapsed time per integrate; native fallback "
+                "factor=%.6f at nominal %.1fHz)",
+                mapper_w, mapper_h, half_life, decay, total_rate);
     if (ros_service_manager_) {
       ros_service_manager_->publish_mapper_workspace();
     }
@@ -775,6 +836,128 @@ void UnifiedPlannerNode::setup() {
   RCLCPP_INFO(get_logger(), "UnifiedPlannerNode (M2 services) ready");
 }
 
+// Place the axis-aligned mapper box around the chassis.
+//
+// "fixed" (default, grasp episodes): the box is centred ONCE after the head
+// sweep and then left alone. The base may move inside the box; stored voxels
+// are never translated, so the map stays world-fixed for the whole
+// plan/execute cycle. A new centre (explicit re-anchor) is a new episode: the
+// backend rebuilds the local map there instead of shifting stale voxels.
+//
+// "follow" (navigation only, opt-in): the centre follows the base in the
+// planner root (axis-aligned, yaw ignored) and the backend shifts the stored
+// TSDF blocks by whole blocks so every voxel keeps its world position.
+void UnifiedPlannerNode::anchor_mapper_box(double x, double y) {
+  const auto center = get_parameter("mapper_grid_center").as_double_array();
+  if (center.size() < 2 || !std::isfinite(x) || !std::isfinite(y)) {
+    return;
+  }
+  const double z = center.size() > 2 ? center[2] : 0.5;
+  const bool follow =
+    get_parameter("mapper_anchor_mode").as_string() == "follow";
+  if (!mapper_center_anchored_) {
+    mapper_anchor_offset_x_ = center[0];
+    mapper_anchor_offset_y_ = center[1];
+    std::vector<double> anchored = center;
+    if (anchored.size() < 3) {
+      anchored.resize(3, 0.0);
+    }
+    // `mapper_grid_center` is a robot-relative offset. In fixed mode the
+    // world centre is the episode anchor plus that offset; the startup grid
+    // is rebuilt once here so it actually covers the robot.
+    anchored[0] = x + center[0];
+    anchored[1] = y + center[1];
+    anchored[2] = z;
+    const bool moved =
+      std::abs(anchored[0] - center[0]) > 1e-9 ||
+      std::abs(anchored[1] - center[1]) > 1e-9;
+    if (moved && !follow) {
+      set_parameter(rclcpp::Parameter("mapper_grid_center", anchored));
+      configure_mapper_from_params();
+    }
+    mapper_anchored_center_ = anchored;
+    mapper_center_anchored_ = true;
+    if (!follow) {
+      if (ros_service_manager_) {
+        ros_service_manager_->publish_mapper_workspace();
+      }
+      RCLCPP_INFO(
+        get_logger(),
+        "Mapper box anchored once at (%.3f, %.3f, %.3f); it stays world-fixed "
+        "while the base moves inside it (grasp episode).",
+        anchored[0], anchored[1], anchored[2]);
+      return;
+    }
+  } else if (std::abs(center[0] - mapper_anchored_center_[0]) > 1e-9 ||
+    std::abs(center[1] - mapper_anchored_center_[1]) > 1e-9)
+  {
+    // An external workspace update moved the box: this is an explicit episode
+    // re-anchor. Keep the new placement relative to the current chassis and,
+    // in follow mode, resume following from there.
+    mapper_anchor_offset_x_ = center[0] - x;
+    mapper_anchor_offset_y_ = center[1] - y;
+    mapper_anchored_center_ = center;
+    if (!follow) {
+      if (ros_service_manager_) {
+        ros_service_manager_->publish_mapper_workspace();
+      }
+      RCLCPP_INFO(
+        get_logger(),
+        "Mapper box re-anchored at (%.3f, %.3f, %.3f); the local map is "
+        "rebuilt for the new episode.",
+        center[0], center[1], z);
+      return;
+    }
+  } else if (!follow) {
+    // Fixed episode, base moving inside the box: never touch stored voxels.
+    return;
+  }
+
+  const double target_x = x + mapper_anchor_offset_x_;
+  const double target_y = y + mapper_anchor_offset_y_;
+  // The backend translates TSDF blocks, whose edge is
+  // mapper_block_size * mapper_voxel_size. Using the ESDF `voxel_size` here
+  // quantises the request to a grid that is not the stored block grid, so the
+  // published centre and the actual block shift disagree.
+  const double step = std::max(
+    0.01, static_cast<double>(get_parameter("mapper_block_size").as_int()) *
+    get_parameter("mapper_voxel_size").as_double());
+  // Quantise to whole TSDF blocks so the backend can translate the stored
+  // blocks exactly (no resampling, no smear) and the published box centre
+  // matches the voxel grid.
+  const int steps_x = static_cast<int>(std::llround(
+    (target_x - center[0]) / step));
+  const int steps_y = static_cast<int>(std::llround(
+    (target_y - center[1]) / step));
+  if (mapper_center_anchored_ && steps_x == 0 && steps_y == 0) {
+    return;
+  }
+  std::vector<double> anchored = center;
+  if (anchored.size() < 3) {
+    anchored.resize(3, 0.0);
+  }
+  anchored[0] = center[0] + static_cast<double>(steps_x) * step;
+  anchored[1] = center[1] + static_cast<double>(steps_y) * step;
+  anchored[2] = z;
+  set_parameter(rclcpp::Parameter("mapper_grid_center", anchored));
+  const bool first = !mapper_center_anchored_;
+  mapper_center_anchored_ = true;
+  mapper_anchored_center_ = anchored;
+  if (bridge_ != nullptr && handle_ >= 0) {
+    bridge_->set_mapper_center(
+      handle_, {anchored[0], anchored[1], anchored[2]});
+  }
+  if (ros_service_manager_) {
+    ros_service_manager_->publish_mapper_workspace();
+  }
+  RCLCPP_INFO(
+    get_logger(),
+    "Mapper box %s at (%.3f, %.3f, %.3f) in '%s' (chassis offset %.3f, %.3f): "
+    "axis-aligned, follows the base without dragging stored voxels.",
+    first ? "placed" : "moved", anchored[0], anchored[1], anchored[2],
+    base_link_.c_str(), mapper_anchor_offset_x_, mapper_anchor_offset_y_);
+}
+
 // Rebuild the Mapper (TSDF/ESDF) from the current mapper_* parameters. Used at
 // startup and by the `set_workspace` service, which changes mapper_extent_xyz /
 // mapper_grid_center and must reallocate the Mapper's grid to the new box.
@@ -814,7 +997,45 @@ void UnifiedPlannerNode::configure_mapper_from_params() {
              << get_parameter("voxel_size").as_double()
              << ",\"image_width\":" << mapper_image_w_
              << ",\"image_height\":" << mapper_image_h_
-             << ",\"decay_factor\":" << mapper_decay_ << "}";
+             << ",\"decay_factor\":" << mapper_decay_
+             // The python runtime converts this to a PER-INTEGRATE factor from
+             // the actual elapsed time (see mapper._apply_time_decay); the
+             // factor above is only the native fallback, which has no per-frame
+             // decay API and still uses the nominal-rate approximation.
+             << ",\"decay_half_life_s\":"
+             << get_parameter("decay_half_life_s").as_double()
+             // Re-anchoring is an episode boundary: "fixed" rebuilds the local
+             // map at the new centre, "follow" is the opt-in navigation mode
+             // that translates stored blocks with the chassis.
+             << ",\"anchor_mode\":\""
+             << get_parameter("mapper_anchor_mode").as_string() << "\"";
+  // LiDAR. The mapper must be built with the number of sensors that arrive per
+  // observation (the laser context batches every configured scan into ONE
+  // range image); with the default 0 the integrator rejects the batch
+  // ("Expected lidar_num_sensors=0, got range_image batch dim N") and laser
+  // returns never reach the ESDF.
+  if (has_parameter("laser_topic")) {
+    const auto topics = get_parameter("laser_topic").as_string_array();
+    std::size_t lidar_count = 0;
+    for (const auto & topic : topics) {
+      if (topic.find_first_not_of(" \t\n\r") != std::string::npos) {
+        ++lidar_count;
+      }
+    }
+    if (lidar_count > 0) {
+      mapper_cfg << ",\"lidar_num_sensors\":" << lidar_count;
+      if (has_parameter("laser_image_height") &&
+        has_parameter("laser_image_width"))
+      {
+        mapper_cfg
+            << ",\"lidar_image_height\":"
+            << get_parameter("laser_image_height").as_int()
+            << ",\"lidar_image_width\":"
+            << get_parameter("laser_image_width").as_int();
+      }
+    }
+  }
+  mapper_cfg << "}";
   // The mapper's Warp kernels load lazily; the recycle/decay kernels only load
   // once frames need block recycling - long after startup and often while the
   // plan lane is capturing a CUDA graph, where the load fails ("misaligned
@@ -822,9 +1043,17 @@ void UnifiedPlannerNode::configure_mapper_from_params() {
   // and warm the mapper under the exclusive GPU barrier so every module is
   // compiled and resident before any planning.
   {
-    auto gpu_guard = curobo_runtime::Runtime::instance().barrier().exclusive();
-    bridge_->configure_mapper(handle_, mapper_cfg.str());
-    bridge_->warmup_mapper(handle_);
+    auto & barrier = curobo_runtime::Runtime::instance().barrier();
+    if (barrier.holds_exclusive()) {
+      // Called from inside a plan/refresh that already owns the GPU: nesting a
+      // second exclusive acquire would deadlock.
+      bridge_->configure_mapper(handle_, mapper_cfg.str());
+      bridge_->warmup_mapper(handle_);
+    } else {
+      auto gpu_guard = barrier.exclusive();
+      bridge_->configure_mapper(handle_, mapper_cfg.str());
+      bridge_->warmup_mapper(handle_);
+    }
   }
 }
 

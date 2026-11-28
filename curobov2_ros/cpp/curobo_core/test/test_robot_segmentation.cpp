@@ -2,20 +2,28 @@
 // RobotSegmentation mask services (FakeBridge). No GPU.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
 
+#include "curobo_core/cameras/camera_robot_segmentation_strategy.hpp"
 #include "curobo_core/core/robot_segmentation.hpp"
 #include "curobo_runtime/fake_bridge.hpp"
 #include "curobov2_ros_interfaces/srv/remove_object.hpp"
 #include "curobov2_ros_interfaces/srv/set_mask.hpp"
 
+using namespace std::chrono_literals;
+using curobo_core::MaskFrameResolver;
 using curobo_core::PerceptionCameraCfg;
 using curobo_core::RobotSegmentation;
+using curobo_core::RobotSegmentationCameraStrategy;
 
 TEST(RobotSegmentation, SetAndRemoveMask)
 {
@@ -101,4 +109,59 @@ TEST(RobotSegmentation, MaskPoseIsConvertedToBaseFrame)
   const auto skipped = segmentation.masks_json(
     [](const std::string &) -> std::optional<std::array<double, 7>> {return std::nullopt;});
   EXPECT_EQ(skipped.find("obj"), std::string::npos) << skipped;
+}
+
+// The masked cloud is the depth image's own pixels reprojected with its
+// intrinsics: the coordinates are in the image's optical frame, not in the
+// configured camera_frame (which may be a shifted/rotated projection frame).
+TEST(RobotSegmentation, MaskedCloudIsInTheDepthImageFrame)
+{
+  if (!rclcpp::ok()) {
+    rclcpp::init(0, nullptr);
+  }
+  auto node = std::make_shared<rclcpp::Node>("unified_planner");
+  curobo_runtime::FakeBridge bridge;
+
+  sensor_msgs::msg::PointCloud2::SharedPtr received;
+  auto subscription = node->create_subscription<sensor_msgs::msg::PointCloud2>(
+    "/astra2/depth/masked_points", 1,
+    [&received](sensor_msgs::msg::PointCloud2::SharedPtr msg) {received = std::move(msg);});
+
+  RobotSegmentationCameraStrategy camera(
+    node.get(), "astra2", "/astra2/depth/image_raw", "", "astra2_curobo_frame",
+    std::vector<double>{100.0, 0.0, 1.0, 0.0, 200.0, 1.5, 0.0, 0.0, 1.0},
+    std::vector<double>{0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0},
+    &bridge, 1,
+    [](std::int64_t) {return std::vector<double>{};},
+    [](const MaskFrameResolver &) {return std::string("[]");});
+
+  sensor_msgs::msg::Image image;
+  image.header.frame_id = "astra2_depth_optical_frame";
+  image.height = 3;
+  image.width = 4;
+  image.encoding = "32FC1";
+  image.step = image.width * 4;
+  image.data.resize(image.height * image.width * sizeof(float));
+  std::fill(
+    reinterpret_cast<float *>(image.data.data()),
+    reinterpret_cast<float *>(image.data.data()) + image.height * image.width, 2.0f);
+
+  auto publisher = node->create_publisher<sensor_msgs::msg::Image>(
+    "/astra2/depth/image_raw", 1);
+  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (!received && std::chrono::steady_clock::now() < deadline) {
+    publisher->publish(image);
+    rclcpp::spin_some(node);
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_NE(received, nullptr);
+  EXPECT_EQ(received->header.frame_id, "astra2_depth_optical_frame");
+
+  // Pixel (u=3, v=2), z=2: x=(u-cx)*z/fx, y=(v-cy)*z/fy, z.
+  ASSERT_EQ(received->width, image.height * image.width);
+  const auto * xyz = reinterpret_cast<const float *>(received->data.data());
+  const std::size_t idx = 2 * image.width + 3;
+  EXPECT_NEAR(xyz[3 * idx + 0], (3.0 - 1.0) * 2.0 / 100.0, 1e-5);
+  EXPECT_NEAR(xyz[3 * idx + 1], (2.0 - 1.5) * 2.0 / 200.0, 1e-5);
+  EXPECT_NEAR(xyz[3 * idx + 2], 2.0, 1e-5);
 }

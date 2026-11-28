@@ -305,15 +305,16 @@ class _SceneClientMixin:
             self._plan_scene_active = True
             self._plan_scene_original = list(self.get_attached_objects() or [])
             self._plan_scene_attached = []
+            self._plan_scene_fit = None
+            self._plan_scene_suspended = False
         desired = _desired_attached(scene)
         if not desired:
-            # No payload for this leg. Drop any stale attach once so a later
-            # leg's attach is a real mutation, not a no-op on a stale fit.
-            if self._plan_scene_attached:
+            # No payload for this leg: drop any attach, including one present
+            # when the burst started. It is restored at the end.
+            if self._plan_scene_attached or self._plan_scene_original:
                 self.detach_object(None)
-                for name in self._plan_scene_original:
-                    self.attach_object(name, joint_state=joint_state)
                 self._plan_scene_attached = []
+                self._plan_scene_suspended = True
             return
         # Attach ONCE, at the configuration where the object is actually
         # grasped. The first post-grasp leg (the retreat) starts at the grasp
@@ -333,6 +334,9 @@ class _SceneClientMixin:
         for name in desired:
             self.attach_object(name, joint_state=joint_state)
         self._plan_scene_attached = list(desired)
+        # Remember the fit configuration for the end-of-burst restore.
+        self._plan_scene_fit = joint_state
+        self._plan_scene_suspended = False
 
     def end_plan_scene(self) -> None:
         """Restore the attach state captured by ``plan_scene``. Called at the end of a plan burst (``TaskExecutor.plan``). Detaches the
@@ -341,13 +345,17 @@ class _SceneClientMixin:
         ops in chain order."""
         if not self._plan_scene_active:
             return
-        if self._plan_scene_attached:
+        if self._plan_scene_attached or self._plan_scene_suspended:
             # Detach-all is the only release the Trigger service offers, so
-            # the pre-burst attachments are restored explicitly.
+            # the pre-burst attachments are restored explicitly, at the same
+            # fit configuration they were planned with.
             self.detach_object(None)
             for name in self._plan_scene_original:
-                self.attach_object(name)
+                self.attach_object(
+                    name, joint_state=getattr(self, "_plan_scene_fit", None))
         self._plan_scene_attached = []
+        self._plan_scene_fit = None
+        self._plan_scene_suspended = False
         self._plan_scene_active = False
         self._plan_scene_original = []
 

@@ -149,6 +149,9 @@ class MockCuroboServer(RobotInterface):
         #: object in hand.
         self.plan_scene_ops = []  # ("attach"|"detach", name)
         self.plan_attach_states = []  # joint positions of each previewed attach
+        #: Execution-time attach fit states. Must equal the leaf's start state,
+        #: NOT the mock's "measured" pose; the regression test pins that.
+        self.attach_states = []
         self.plan_attach_snapshots = []  # frozenset(attached) per plan() solve
         self._plan_scene_active = False
         self._plan_scene_original = set()
@@ -436,6 +439,8 @@ class MockCuroboServer(RobotInterface):
 
     def attach_object(self, name: str, joint_state=None, link=None) -> bool:
         self.attached.add(name)
+        self.attach_states.append(
+            [float(v) for v in (getattr(joint_state, "position", []) or [])])
         # the object travels with the flange; keep its world pose available
         # so a later GeneratePlacePose can still read it (the real pipeline
         # estimates it from the gripper transform instead).

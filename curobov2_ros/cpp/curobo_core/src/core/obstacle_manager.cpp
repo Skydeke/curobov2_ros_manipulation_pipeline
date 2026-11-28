@@ -332,9 +332,9 @@ bool ObstacleManager::remove_all_objects(std::string & message)
 // PORT: obstacle_manager.refresh_esdf
 bool ObstacleManager::refresh_esdf()
 {
-  // The mapper integrates around a frame that moves with the robot
-  // (`mapper_frame`, e.g. base_link) while the solvers plan in a fixed root
-  // (odom). Place the grid in the planner base before the ESDF is rebuilt.
+  // In the world-fixed mode (mapper_frame == planner base) the provider keeps
+  // the axis-aligned box around the chassis and the pose is the identity; the
+  // backend also shifts the stored TSDF blocks so old voxels do not move.
   if (esdf_frame_pose_provider_) {
     std::array<double, 3> position{0.0, 0.0, 0.0};
     std::array<double, 4> quaternion{1.0, 0.0, 0.0, 0.0};

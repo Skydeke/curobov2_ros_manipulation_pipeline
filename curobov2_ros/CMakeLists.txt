@@ -138,6 +138,11 @@ add_library(curobo_core SHARED
   cpp/curobo_core/src/lasers/laser_scan_strategy.cpp
   cpp/curobo_core/src/convert.cpp
   cpp/curobo_core/src/adapters/adapter_chain.cpp
+  cpp/curobo_core/src/planning/default_plugins.cpp
+  cpp/curobo_core/src/planning/optimization_problem_chain.cpp
+  cpp/curobo_core/src/planning/rollout_cost_chain.cpp
+  cpp/curobo_core/src/planning/rollout_costs.cpp
+  cpp/curobo_core/src/planning/trajectory_post_processor_chain.cpp
 )
 
 target_include_directories(curobo_core PUBLIC
@@ -175,6 +180,13 @@ install(TARGETS curobo_core
   RUNTIME DESTINATION bin
 )
 install(DIRECTORY cpp/curobo_core/include/ DESTINATION include)
+
+# Planning extension points exported by this package. The XML declares the
+# no-op defaults; downstream packages register their own classes against
+# `curobov2_ros` with pluginlib_export_plugin_description_file.
+pluginlib_export_plugin_description_file(
+  curobov2_ros cpp/curobo_core/planning_plugins.xml)
+install(FILES cpp/curobo_core/PLANNING_PLUGINS.md DESTINATION share/${PROJECT_NAME})
 
 # ---------------------------------------------------------------------------
 # The planner component + the standalone server.
@@ -313,8 +325,14 @@ if(BUILD_TESTING)
   ament_add_gtest(test_planners cpp/curobo_core/test/test_planners.cpp)
   target_link_libraries(test_planners curobo_core)
 
+  ament_add_gtest(test_planning_plugins cpp/curobo_core/test/test_planning_plugins.cpp)
+  target_link_libraries(test_planning_plugins curobo_core rclcpp::rclcpp pluginlib::pluginlib)
+
   ament_add_gtest(test_multipoint_planner cpp/curobo_core/test/test_multipoint_planner.cpp)
   target_link_libraries(test_multipoint_planner curobo_core)
+
+  ament_add_gtest(test_cartesian_planner_waypoints cpp/curobo_core/test/test_cartesian_planner_waypoints.cpp)
+  target_link_libraries(test_cartesian_planner_waypoints curobo_core)
 
   ament_add_gtest(test_reactive_controller cpp/curobo_core/test/test_reactive_controller.cpp)
   target_link_libraries(test_reactive_controller curobo_core rclcpp::rclcpp ${curobov2_ros_interfaces_TARGETS})

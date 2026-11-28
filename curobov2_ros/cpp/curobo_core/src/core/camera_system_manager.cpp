@@ -141,6 +141,7 @@ void CameraSystemManager::configure()
   camera_context_ = std::make_unique<CameraContext>(node_);
   // PORT: callback_group=getattr(node, '_perception_callback_group', None).
   rclcpp::CallbackGroup::SharedPtr group = callback_group_;
+  int mapper_camera_index = 0;
   for (const auto & cfg : cfgs) {
     RCLCPP_INFO(
       node_->get_logger(),
@@ -161,7 +162,8 @@ void CameraSystemManager::configure()
       // strategy has already gated at the same rate - a second gate here would
       // beat against the first and halve the effective rate. Only a strategy
       // reading the driver's topic directly gets the gate.
-      cfg.mapper_topic == cfg.depth_topic ? cfg.frame_rate_hz : 0.0);
+      cfg.mapper_topic == cfg.depth_topic ? cfg.frame_rate_hz : 0.0,
+      mapper_camera_index++);
     // PORT: the depth strategy bumps node.perception_epoch on integrate.
     strategy->set_on_integrated(on_integrated_);
     // Decay is anchored per integrate(): use the capped rate, not the sensor rate.

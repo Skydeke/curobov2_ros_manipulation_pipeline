@@ -18,6 +18,8 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 
 find_package(Python3 COMPONENTS Development.Embed REQUIRED)
 find_package(pybind11 REQUIRED)
@@ -32,6 +34,8 @@ target_link_libraries(graspgenx_component
   ${geometry_msgs_TARGETS}
   ${std_msgs_TARGETS}
   ${visualization_msgs_TARGETS}
+  tf2::tf2
+  tf2_ros::tf2_ros
   Python3::Python
   pybind11::embed
 )
@@ -56,7 +60,22 @@ install(TARGETS graspgenx_component
 )
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  # Pure geometry only: no interpreter, GPU, ROS graph or GraspGenX model.
+  ament_add_gtest(test_grasp_geometry test/test_grasp_geometry.cpp)
+  target_include_directories(test_grasp_geometry PRIVATE src)
+  target_link_libraries(test_grasp_geometry ${geometry_msgs_TARGETS})
+
+  ament_add_gtest(test_grasp_markers test/test_grasp_markers.cpp)
+  target_include_directories(test_grasp_markers PRIVATE src)
+  target_link_libraries(test_grasp_markers
+    ${geometry_msgs_TARGETS}
+    ${visualization_msgs_TARGETS}
+    ${grasp_pose_detection_interfaces_TARGETS})
+endif()
+
 ament_export_dependencies(
   rclcpp rclcpp_components grasp_pose_detection_interfaces sensor_msgs
-  geometry_msgs std_msgs visualization_msgs)
+  geometry_msgs std_msgs visualization_msgs tf2 tf2_ros)
 ament_package()

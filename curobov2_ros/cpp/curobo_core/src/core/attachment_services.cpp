@@ -50,8 +50,42 @@ void AttachmentServices::attach(const std::string & object_name, const std::vect
     obstacle_manager_->set_attached(object_name);
     obstacle_manager_->mark_world_pushed();
   }
+  stabilize_scene(object_name, true);
   RCLCPP_INFO(
     node_->get_logger(), "Attached '%s' to link '%s'", object_name.c_str(), ATTACH_LINK);
+}
+
+void AttachmentServices::stabilize_scene(
+  const std::string & object_name, bool expected_attached)
+{
+  // Do not return before the solver's scene contains this attachment: the
+  // caller plans the very next leg against it.
+  if (!bridge_->world_push(handle_)) {
+    throw std::runtime_error(
+      "collision world push failed; the solver scene is not the one this call "
+      "produced");
+  }
+  bridge_->device_sync();
+  if (obstacle_manager_ == nullptr) {
+    return;
+  }
+  obstacle_manager_->mark_world_pushed();
+  const auto view = obstacle_manager_->get_scene_objects();
+  for (std::size_t i = 0; i < view.names.size(); ++i) {
+    if (view.names[i] != object_name) {
+      continue;
+    }
+    const bool attached = i < view.attached.size() && view.attached[i];
+    if (attached != expected_attached) {
+      throw std::runtime_error(
+        "object '" + object_name + "' attached flag is not " +
+        (expected_attached ? "true" : "false") +
+        " after the call; the collision scene is not safe");
+    }
+    return;
+  }
+  throw std::runtime_error(
+    "object '" + object_name + "' is not in the collision scene");
 }
 
 // PORT: attachment_services.detach
@@ -65,6 +99,9 @@ std::string AttachmentServices::detach()
   if (obstacle_manager_ != nullptr) {
     obstacle_manager_->clear_attached();
     obstacle_manager_->mark_world_pushed();
+  }
+  if (!released.empty()) {
+    stabilize_scene(released, false);
   }
   RCLCPP_INFO(node_->get_logger(), "Detached '%s' from '%s'", released.c_str(), ATTACH_LINK);
   return released;

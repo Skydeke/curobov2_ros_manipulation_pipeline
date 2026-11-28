@@ -24,11 +24,13 @@ DepthMapCameraStrategy::DepthMapCameraStrategy(
   const std::optional<std::vector<double>> & extrinsics,
   curobo_runtime::IBridge * bridge, curobo_runtime::RobotHandle handle,
   rclcpp::CallbackGroup::SharedPtr callback_group, curobo_runtime::GpuLane * lane,
-  int mapper_image_width, int mapper_image_height, double max_update_rate_hz)
+  int mapper_image_width, int mapper_image_height, double max_update_rate_hz,
+  int camera_index)
 : CameraStrategy(node, camera_name, topic, camera_info_topic, frame_id, intrinsics, extrinsics,
     max_update_rate_hz),
   bridge_(bridge), handle_(handle), lane_(lane),
-  mapper_image_width_(mapper_image_width), mapper_image_height_(mapper_image_height)
+  mapper_image_width_(mapper_image_width), mapper_image_height_(mapper_image_height),
+  camera_index_(camera_index)
 {
   // The map is integrated around the robot base — see integration_frame().
   base_frame_ = integration_frame(node_);
@@ -106,7 +108,19 @@ void DepthMapCameraStrategy::callback_depth_map(const sensor_msgs::msg::Image & 
     geometry_msgs::msg::TransformStamped transform;
     std::string base_frame;
     for (const std::string & candidate : integration_frame_candidates(node_)) {
+      // Resolve the camera pose at the DEPTH FRAME's capture stamp, not the
+      // latest TF. During a PTU/base move the two differ; projecting the image
+      // with a later camera pose smears and offsets the voxels.
+      const auto stamped = lookup_transform_at(
+        *tf_buffer_, candidate, camera, msg.header.stamp);
+      if (stamped.has_value()) {
+        transform = *stamped;
+        base_frame = candidate;
+        break;
+      }
       try {
+        // Only when the stamped lookup is unavailable (e.g. a static transform)
+        // fall back to the latest sample.
         transform = get_transform(*tf_buffer_, candidate, camera);
         base_frame = candidate;
         break;
@@ -217,7 +231,7 @@ bool DepthMapCameraStrategy::integrate_once(
       auto future = lane_->submit_if_idle(
         opts,
         [this, frame, k, pose]() {
-          bridge_->depth_integrate(handle_, frame, k, pose);
+          bridge_->depth_integrate(handle_, camera_index_, frame, k, pose);
           // PORT: `node.perception_epoch += 1` runs INSIDE the job, AFTER the
           // integrate, so the ESDF freshness gate never advances for a frame
           // that never landed.
@@ -232,7 +246,7 @@ bool DepthMapCameraStrategy::integrate_once(
     }
     // PORT: a depth integrate is GPU work -> shared barrier.
     auto gpu_guard = curobo_runtime::Runtime::instance().barrier().shared();
-    bridge_->depth_integrate(handle_, frame, k, pose);
+    bridge_->depth_integrate(handle_, camera_index_, frame, k, pose);
     if (on_integrated_) {
       on_integrated_();   // PORT: node.perception_epoch += 1
     }

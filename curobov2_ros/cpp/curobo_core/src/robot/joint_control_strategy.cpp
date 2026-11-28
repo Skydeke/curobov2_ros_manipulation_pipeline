@@ -410,6 +410,20 @@ void JointCommandStrategy::send_as_action(
           if (!goal_handle) {
             route_ptr->result = ActionResult{
               false, 0, 0, "action goal rejected / not accepted"};
+            // A rejected route means this segment will never run as planned.
+            // Cancel the siblings NOW instead of waiting for the execute loop
+            // to notice: the arm would otherwise keep tracking a trajectory
+            // whose base is not moving.
+            for (auto & other : routes_) {
+              if (&other == route_ptr || !other.goal_handle || !other.client) {
+                continue;
+              }
+              try {
+                other.client->async_cancel_goal(other.goal_handle);
+              } catch (const std::exception &) {
+                // best-effort
+              }
+            }
             return;
           }
           route_ptr->goal_handle = goal_handle;

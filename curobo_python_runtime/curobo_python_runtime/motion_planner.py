@@ -149,6 +149,45 @@ def graph_attempt_used(cfg) -> bool:
     ``enable_graph_attempt < max_attempts``."""
     max_attempts, enable_graph_attempt = cfg
     return enable_graph_attempt < max_attempts
+def rrt_planner_options(cfg: dict) -> dict:
+    """BiRRT tuning forwarded to cuRobo for the graph seed path.
+
+    The node declares ``rrt_max_iterations`` (the launch sets 256) and the native
+    bridge applies it (``rrt.max_iterations = max(32, rrt_max_iterations)``), but
+    this runtime never forwarded it: ``plan_cspace``'s RRT fallback therefore ran
+    cuRobo's default budget of 12 iterations x 24 samples. That is far too little
+    to connect a 10-DOF whole-body configuration - the three base prismatic
+    joints alone span 20 m - so "RRT enabled" behaved like "no graph seeding" and
+    a large arm reconfiguration failed on both attempts.
+
+    Mirrors the native policy: a positive ``rrt_max_iterations`` becomes
+    ``max_iterations``; an explicit ``rrt_planner_config`` dict wins over it.
+    """
+    options: dict = {}
+    try:
+        iterations = int(cfg.get("rrt_max_iterations", 0) or 0)
+    except (TypeError, ValueError):
+        iterations = 0
+    if iterations > 0:
+        options["max_iterations"] = iterations
+    try:
+        nodes = int(cfg.get("rrt_max_nodes_per_tree", 0) or 0)
+    except (TypeError, ValueError):
+        nodes = 0
+    if nodes <= 0 and iterations > 0:
+        # Older wire configs do not forward the artifact's capacity; size the
+        # tree for the iteration budget instead of letting cuRobo's small
+        # default reject the configuration.
+        nodes = max(20000, 2 + 4 * iterations * 24)
+    if nodes > 0:
+        # The artifact exports a fixed tree capacity; the RRT constructor
+        # rejects an iteration budget that could overflow it. Forward the same
+        # capacity the native planner uses instead of cuRobo's small default.
+        options["max_nodes_per_tree"] = nodes
+    explicit = cfg.get("rrt_planner_config")
+    if isinstance(explicit, dict):
+        options.update(explicit)
+    return options
 def _prime_passive_hold(planner) -> None:
     """Capture the target-cspace cost kernel while it is enabled.
 
@@ -276,8 +315,9 @@ def motion_planner_build(handle: int, cfg_json: str) -> None:
                 graph_config["graph_planner"].update(cfg["graph_planner"])
             kwargs["graph_planner_config"] = graph_config
         elif graph_algorithm == "rrt":
-            if cfg.get("rrt_planner_config"):
-                kwargs["rrt_planner_config"] = cfg["rrt_planner_config"]
+            rrt_options = rrt_planner_options(cfg)
+            if rrt_options:
+                kwargs["rrt_planner_config"] = rrt_options
         else:
             raise ValueError(
                 f"motion_planner_build: unknown graph_planner_algorithm "

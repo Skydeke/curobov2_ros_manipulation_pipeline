@@ -24,8 +24,14 @@ LaserScanLaserStrategy::LaserScanLaserStrategy(
   if (callback_group) {
     options.callback_group = callback_group;
   }
+  // Sensor-data QoS (best_effort). A RELIABLE subscriber cannot receive from a
+  // best_effort publisher - the Hokuyo merger publishes its merged scan
+  // best_effort, so the previous default-QoS subscription silently received
+  // nothing ("requesting incompatible QoS ... No messages will be sent"), which
+  // in turn kept the all-lasers-ready gate closed and blocked EVERY laser
+  // integration. best_effort is compatible with both publisher kinds.
   subscription_ = node_->create_subscription<sensor_msgs::msg::LaserScan>(
-    topic_, 1,
+    topic_, rclcpp::SensorDataQoS(),
     std::bind(
       &LaserScanLaserStrategy::callback_laserscan, this, std::placeholders::_1), options);
   worker_ = std::thread(&LaserScanLaserStrategy::integrate_loop, this);

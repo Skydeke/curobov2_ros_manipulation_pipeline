@@ -18,6 +18,7 @@ class FakeRobot:
     driven: list = field(default_factory=list)
     ops: list = field(default_factory=list)
     replayed: list = field(default_factory=list)
+    attach_states: list = field(default_factory=list)
 
     def execute(self, request, trajectory):
         self.driven.append(request)
@@ -37,8 +38,10 @@ class FakeRobot:
     def detach_object(self, payload=None):
         self.ops.append(("detach", payload))
 
-    def attach_object(self, payload):
+    def attach_object(self, payload, joint_state=None):
         self.ops.append(("attach", payload))
+        self.attach_states.append(
+            [float(v) for v in (getattr(joint_state, "position", []) or [])])
 
 
 def _replay_goal():

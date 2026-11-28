@@ -33,6 +33,7 @@
 #include "curobo_robot_runtime/scene.h"
 #include "curobo_robot_runtime/trajectory_optimization.h"
 #include "curobo_mapper_runtime/api.h"
+#include "curobo_mapper_runtime/mapper_policy.h"
 #include "curobo_runtime/py_bridge.hpp"
 
 #include "curobo_cpp_runtime/artifact_bundle.hpp"
@@ -106,16 +107,43 @@ struct CppBridge::Impl
     CuroboMapperDeviceView view{};
     int image_height{0};
     int image_width{0};
+    int image_cameras{1};
     int esdf_count{0};
     curobo::robot::ObstacleHandle voxel_handle{};
     bool voxel_added{false};
     std::array<double, 3> frame_position{{0.0, 0.0, 0.0}};
     std::array<double, 4> frame_quaternion{{1.0, 0.0, 0.0, 0.0}};
+    // Requested box centre in the mapper frame. The native artifact's kernels
+    // bake their own local origin, so integration shifts sensor poses by
+    // (view.origin - grid_center) and the Scene grid is placed at that offset.
+    std::array<double, 3> grid_center{{0.0, 0.0, 0.5}};
+    //: Opt-in navigation mode. The default (fixed episode anchor) refuses
+    //: set_mapper_center() translations so stored voxels cannot move under an
+    //: in-flight grasp.
+    bool follow_mode{false};
+    // Python parity: convert the configured wall-clock half-life into a
+    // per-integrate factor from the elapsed time between integrations, so a
+    // camera that integrates slower than the nominal rate still decays at the
+    // requested half-life.
+    double decay_half_life_s{0.0};
+    float minimum_tsdf_weight{0.1F};
+    std::chrono::steady_clock::time_point last_integrate_time{};
+    bool has_integrate_time{false};
     DeviceBuffer depth;
     DeviceBuffer rgb;
     DeviceBuffer intrinsics;
     DeviceBuffer camera_positions;
     DeviceBuffer camera_quaternions;
+    // Optional: artifacts without LiDAR kernels leave these buffers empty.
+    int lidar_sensors{0};
+    int lidar_image_height{0};
+    int lidar_image_width{0};
+    DeviceBuffer lidar_range_images;
+    DeviceBuffer lidar_positions;
+    DeviceBuffer lidar_quaternions;
+    DeviceBuffer lidar_valid_range;
+    DeviceBuffer lidar_elevation_range;
+    DeviceBuffer esdf_field;
     ~MapperState()
     {
       if (runtime != nullptr) {
@@ -145,6 +173,22 @@ struct CppBridge::Impl
   std::unique_ptr<NativeScene> scene;
   std::unique_ptr<curobo::robot::Kinematics> kinematics;
   std::unique_ptr<curobo::robot::MotionPlanner> planner;
+  // Scoped override of the planner's position bounds for one request.
+  struct ScopedPositionBounds
+  {
+    explicit ScopedPositionBounds(
+      Impl * owner, const curobo_runtime::PlanRequest & request);
+    ~ScopedPositionBounds();
+    ScopedPositionBounds(const ScopedPositionBounds &) = delete;
+    ScopedPositionBounds & operator=(const ScopedPositionBounds &) = delete;
+
+    Impl * impl{nullptr};
+    bool active{false};
+  };
+  // Fail-closed check for paths produced outside TrajOpt's bounds cost.
+  bool respects_position_bounds(
+    const curobo_runtime::PlanOutcome & outcome,
+    const curobo_runtime::PlanRequest & request) const;
   std::unique_ptr<curobo::robot::InverseKinematics> ik;
   std::unique_ptr<curobo::robot::MpcController> mpc;
 
@@ -386,9 +430,10 @@ struct CppBridge::Impl
     const auto & q = mapper->frame_quaternion;
     const auto & t = mapper->frame_position;
     const double w = q[0], x = q[1], y = q[2], z = q[3];
-    const double vx = mapper->view.origin[0];
-    const double vy = mapper->view.origin[1];
-    const double vz = mapper->view.origin[2];
+    // Local grid centre -> mapper-frame box centre.
+    const double vx = mapper->grid_center[0] - mapper->view.origin[0];
+    const double vy = mapper->grid_center[1] - mapper->view.origin[1];
+    const double vz = mapper->grid_center[2] - mapper->view.origin[2];
     const double tx = 2.0 * (y * vz - z * vy);
     const double ty = 2.0 * (z * vx - x * vz);
     const double tz = 2.0 * (x * vy - y * vx);
@@ -477,7 +522,7 @@ struct CppBridge::Impl
       reinterpret_cast<std::uint64_t>(centers.get()),
       reinterpret_cast<std::uint64_t>(pools.get()),
       reinterpret_cast<std::uint64_t>(counter.get()),
-      capacity, 1, static_cast<float>(0.5 * voxel), 0, &required, &written);
+      capacity, 0, 0.0F, 0, &required, &written);
     if (rc == 0) {
       int observed = 0;
       cuda_check(
@@ -505,14 +550,22 @@ struct CppBridge::Impl
         }
       }
     }
+    std::array<double, 3> local_shift{
+      mapper->view.origin[0] - mapper->grid_center[0],
+      mapper->view.origin[1] - mapper->grid_center[1],
+      mapper->view.origin[2] - mapper->grid_center[2]};
     for (const auto & name : attached_objects) {
       const SceneObjectRecord * record = scene ? scene->object(name) : nullptr;
       if (record == nullptr) {
         continue;
       }
+      // The field is in the mapper's local frame; attached objects are in the
+      // mapper frame, so shift them like the sensor poses.
+      const double px = record->pose.position[0] + local_shift[0];
+      const double py = record->pose.position[1] + local_shift[1];
+      const double pz = record->pose.position[2] + local_shift[2];
       const auto inv = pose_inverse({
-        record->pose.position[0], record->pose.position[1],
-        record->pose.position[2], record->pose.quaternion[0],
+        px, py, pz, record->pose.quaternion[0],
         record->pose.quaternion[1], record->pose.quaternion[2],
         record->pose.quaternion[3]});
       const double radius = (record->type == 1)
@@ -522,17 +575,17 @@ struct CppBridge::Impl
           static_cast<double>(record->dims[1] * record->dims[1]) +
           static_cast<double>(record->dims[2] * record->dims[2])) * 0.5;
       const int min_x = std::max(0, static_cast<int>(std::floor(
-        (record->pose.position[0] - radius - ox) / voxel)));
+        (px - radius - ox) / voxel)));
       const int max_x = std::min(nx - 1, static_cast<int>(std::ceil(
-        (record->pose.position[0] + radius - ox) / voxel)));
+        (px + radius - ox) / voxel)));
       const int min_y = std::max(0, static_cast<int>(std::floor(
-        (record->pose.position[1] - radius - oy) / voxel)));
+        (py - radius - oy) / voxel)));
       const int max_y = std::min(ny - 1, static_cast<int>(std::ceil(
-        (record->pose.position[1] + radius - oy) / voxel)));
+        (py + radius - oy) / voxel)));
       const int min_z = std::max(0, static_cast<int>(std::floor(
-        (record->pose.position[2] - radius - oz) / voxel)));
+        (pz - radius - oz) / voxel)));
       const int max_z = std::min(nz - 1, static_cast<int>(std::ceil(
-        (record->pose.position[2] + radius - oz) / voxel)));
+        (pz + radius - oz) / voxel)));
       const std::array<float, 3> half{
         record->dims[0] * 0.5F, record->dims[1] * 0.5F, record->dims[2] * 0.5F};
       for (int ix = min_x; ix <= max_x; ++ix) {
@@ -557,9 +610,37 @@ struct CppBridge::Impl
     }
     cuda_check(
       "esdf_refresh",
-      cudaMemcpy(
-        reinterpret_cast<void *>(mapper->view.esdf_dist_field), field.data(),
-        field.size() * sizeof(__half), cudaMemcpyHostToDevice));
+      cudaDeviceSynchronize());
+    const std::size_t field_bytes = field.size() * sizeof(__half);
+    if (mapper->esdf_field.bytes() != field_bytes) {
+      mapper->esdf_field.allocate(field_bytes);
+    }
+    mapper->esdf_field.upload(field);
+  }
+
+  void apply_native_time_decay(MapperState & state)
+  {
+    if (!(state.decay_half_life_s > 0.0)) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    float factor = 1.0F;
+    if (state.has_integrate_time) {
+      const double dt = std::chrono::duration<double>(
+        now - state.last_integrate_time).count();
+      // The shared policy caps a long stall (paused sim/planner) so one
+      // integrate cannot wipe the map: two half-lives already leaves ~25%.
+      factor = static_cast<float>(
+        curobo_mapper_runtime::policy::decayFactorForElapsed(
+          state.decay_half_life_s, dt));
+    }
+    state.last_integrate_time = now;
+    state.has_integrate_time = true;
+    if (curobo_mapper_set_tsdf_runtime_parameters(
+        state.runtime, factor, state.minimum_tsdf_weight) != 0)
+    {
+      fail("mapper_decay", curobo_mapper_last_error());
+    }
   }
 
   void update_native_voxel_grid()
@@ -570,7 +651,7 @@ struct CppBridge::Impl
     }
     update_collision_esdf();
     scene->scene().update_voxel_grid_cuda(
-      mapper->voxel_handle, mapper->view.esdf_dist_field,
+      mapper->voxel_handle, reinterpret_cast<std::uint64_t>(mapper->esdf_field.get()),
       static_cast<std::size_t>(mapper->esdf_count));
   }
 

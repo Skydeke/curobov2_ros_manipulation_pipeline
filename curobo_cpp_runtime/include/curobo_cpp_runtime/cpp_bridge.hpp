@@ -125,13 +125,17 @@ public:
   void set_esdf_pose(
     curobo_runtime::RobotHandle handle, const std::array<double, 3> & position,
     const std::array<double, 4> & quaternion_wxyz) override;
+  void set_mapper_center(
+    curobo_runtime::RobotHandle handle,
+    const std::array<double, 3> & center) override;
   curobo_runtime::VoxelGrid voxel_grid(curobo_runtime::RobotHandle handle) override;
   int clear_voxel_map(curobo_runtime::RobotHandle handle) override;
   int clear_voxel_region(
     curobo_runtime::RobotHandle handle, const std::array<double, 3> & bounds_min,
     const std::array<double, 3> & bounds_max) override;
   void depth_integrate(
-    curobo_runtime::RobotHandle handle, const curobo_runtime::TensorF32 & depth,
+    curobo_runtime::RobotHandle handle, int camera_index,
+    const curobo_runtime::TensorF32 & depth,
     const curobo_runtime::TensorF32 & intrinsics,
     const std::array<double, 7> & camera_pose) override;
   void lidar_integrate(

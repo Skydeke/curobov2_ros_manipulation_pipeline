@@ -91,7 +91,7 @@ TEST(CppBridgeContract, UnsupportedMethodsNameThemselves)
     [&]() {bridge.clear_voxel_map(1);});
   throws_with_method("depth_integrate",
     [&]() {
-      bridge.depth_integrate(1, q, q, {0, 0, 0, 1, 0, 0, 0});
+      bridge.depth_integrate(1, 0, q, q, {0, 0, 0, 1, 0, 0, 0});
     });
   throws_with_method("lidar_integrate",
     [&]() {bridge.lidar_integrate(1, q, q, q, q);});

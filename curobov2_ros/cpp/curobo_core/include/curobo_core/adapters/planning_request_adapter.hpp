@@ -29,8 +29,16 @@ struct RequestContext
 {
   curobov2_ros_interfaces::msg::TrajectoryGoal & goal;
   const std::vector<std::string> & joint_names;
-  const std::vector<double> & lower;
-  const std::vector<double> & upper;
+  /// Request bounds in cspace order. These are MUTABLE copies of the model
+  /// limits: an adapter may narrow an entry and set the matching `narrowed`
+  /// flag. The chain hands the narrowed bounds to the server, which fails a
+  /// planned trajectory that leaves them - the cuRobo counterpart of a MoveIt
+  /// path constraint (the wire message has no such field).
+  std::vector<double> lower;
+  std::vector<double> upper;
+  /// 1 = this joint's bounds were narrowed by an adapter and the planned
+  /// trajectory must stay inside them.
+  std::vector<std::uint8_t> narrowed;
   const std::vector<std::uint8_t> & continuous;
   /// Start resolved into cspace order (may be empty when the request has no
   /// start and the server has no current pose yet).

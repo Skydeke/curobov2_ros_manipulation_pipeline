@@ -72,8 +72,14 @@ PlannerResult ClassicPlanner::plan(const curobo_runtime::PlanRequest & request)
   }
   if (!result.trajectory.success) {
     result.success = false;
-    // PORT: single_planner "Planning failed: no solution found (plan_pose returned None)"
+    // PORT: single_planner "Planning failed: no solution found (plan_pose
+    // returned None)". Keep that text, but append the solver's own status when
+    // it reports one: without it every failure reads identically and a
+    // start-state collision cannot be told apart from an unreachable goal.
     result.message = "Planning failed: no solution found (plan_pose returned None)";
+    if (!result.trajectory.status.empty() && result.trajectory.status != "no solution") {
+      result.message += " [" + result.trajectory.status + "]";
+    }
     return result;
   }
   result.success = true;
@@ -110,6 +116,9 @@ PlannerResult JointSpacePlanner::plan(const curobo_runtime::PlanRequest & reques
   if (!result.trajectory.success) {
     result.success = false;
     result.message = "Planning failed: no solution found (plan_cspace returned None)";
+    if (!result.trajectory.status.empty() && result.trajectory.status != "no solution") {
+      result.message += " [" + result.trajectory.status + "]";
+    }
     return result;
   }
   result.success = true;

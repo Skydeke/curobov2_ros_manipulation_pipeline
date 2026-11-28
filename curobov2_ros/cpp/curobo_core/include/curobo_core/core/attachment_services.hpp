@@ -52,6 +52,7 @@ public:
     const std::vector<double> & positions, const std::vector<std::string> & names) const;
 
 private:
+  void stabilize_scene(const std::string & object_name, bool expected_attached);
   void handle_attach_object(
     const std::shared_ptr<curobov2_ros_interfaces::srv::AttachObject::Request> request,
     std::shared_ptr<curobov2_ros_interfaces::srv::AttachObject::Response> response);

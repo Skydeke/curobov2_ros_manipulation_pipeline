@@ -17,11 +17,16 @@
 #include "curobo_runtime/fake_bridge.hpp"
 
 using curobo_core::align_trajectory_to_measured;
+using curobo_core::check_trajectory_continuity;
 using curobo_core::choose_window_shift;
 using curobo_core::ContinuousJointTracker;
+using curobo_core::intersect_continuous_band;
+using curobo_core::kContinuousWindowMargin;
+using curobo_core::kPiContinuous;
 using curobo_core::ExecutionMode;
 using curobo_core::is_zero_delta;
 using curobo_core::kTwoPiContinuous;
+using curobo_core::lift_bounded_joint_into_limits;
 using curobo_core::periodic_lift;
 using curobo_core::PlannerFactory;
 using curobo_core::PlannerManager;
@@ -84,6 +89,54 @@ TEST(ContinuousJoints, WindowShiftAlwaysFitsAShortestPathSegment)
   }
 }
 
+TEST(ContinuousJoints, PoseBandKeepsANarrowedBaseYawWindow)
+{
+  // A base_yaw_joint is continuous, but the follow-base adapter narrows
+  // it (Cartesian leg: +/-1 mrad around the start). The pose-leg band must
+  // INTERSECT, not replace, that window; a +/-pi overwrite let the solver
+  // rotate the whole base and the plan was then rejected.
+  const double start = 1.577452;
+  const double adapter_low = start - 1.0e-3;
+  const double adapter_high = start + 1.0e-3;
+  const auto band = intersect_continuous_band(
+    start, adapter_low, adapter_high);
+  EXPECT_NEAR(band.lower, adapter_low, 1e-12);
+  EXPECT_NEAR(band.upper, adapter_high, 1e-12);
+  EXPECT_NEAR(band.upper - band.lower, 2.0e-3, 1e-12);
+}
+
+TEST(ContinuousJoints, PoseBandNarrowsAnArmContinuousJointToOneTurn)
+{
+  // An arm continuous joint such as arm/joint_3 on the parser's two-turn
+  // [-2*pi, 2*pi] chart. The band is one turn around the start, so IK cannot
+  // return the far 2*pi representation.
+  const double start = 0.4;
+  const auto band = intersect_continuous_band(
+    start, -kTwoPiContinuous, kTwoPiContinuous);
+  EXPECT_NEAR(band.lower, start - (kPiContinuous - kContinuousWindowMargin), 1e-12);
+  EXPECT_NEAR(band.upper, start + (kPiContinuous - kContinuousWindowMargin), 1e-12);
+  EXPECT_LT(band.upper - band.lower, kTwoPiContinuous);
+  EXPECT_LE(band.lower, start);
+  EXPECT_GE(band.upper, start);
+}
+
+TEST(ContinuousJoints, PoseBandNeverWidensAnAdapterWindowOrEmptiesIt)
+{
+  // A narrow adapter window is returned unchanged (never widened).
+  const auto narrow = intersect_continuous_band(0.0, -0.05, 0.05);
+  EXPECT_NEAR(narrow.lower, -0.05, 1e-12);
+  EXPECT_NEAR(narrow.upper, 0.05, 1e-12);
+  // A two-turn model window is clamped to the one-turn band.
+  const auto clamped = intersect_continuous_band(0.0, -10.0, 10.0);
+  EXPECT_NEAR(clamped.lower, -(kPiContinuous - kContinuousWindowMargin), 1e-12);
+  EXPECT_NEAR(clamped.upper, kPiContinuous - kContinuousWindowMargin, 1e-12);
+  // A window that does not overlap the band is left as-is, never widened to
+  // the band and never collapsed to an empty interval.
+  const auto disjoint = intersect_continuous_band(5.0, -0.05, 0.05);
+  EXPECT_NEAR(disjoint.lower, -0.05, 1e-12);
+  EXPECT_NEAR(disjoint.upper, 0.05, 1e-12);
+}
+
 TEST(ContinuousJoints, TrackerUnwrapsAcrossTheSeam)
 {
   ContinuousJointTracker tracker;
@@ -129,6 +182,130 @@ TEST(ContinuousJoints, GenuineLongStepIsRejectedNotRewritten)
   const auto result = align_trajectory_to_measured(
     names, positions, names, {0.0}, {"j1"});
   EXPECT_FALSE(result.ok);
+}
+
+TEST(ContinuousJoints, EveryAdjacentWaypointStepStaysWithinPi)
+{
+  // A plan that is continuous on the measured branch has no +/-2*pi jump. The
+  // replay guard refuses anything else rather than silently unwrapping a single
+  // point (which would change the validated path and the velocity feed-forward).
+  std::vector<std::string> names = {"j1", "j2"};
+  std::vector<std::vector<double>> positions = {
+    {3.0, 0.0}, {3.6, 0.1}, {4.2, 0.2}, {4.8, 0.3}};
+  const auto result = align_trajectory_to_measured(
+    names, positions, names, {3.0, 0.0}, {"j1"});
+  ASSERT_TRUE(result.ok) << result.error;
+  for (std::size_t i = 1; i < positions.size(); ++i) {
+    EXPECT_LT(std::fabs(positions[i][0] - positions[i - 1][0]), 3.141592653589793);
+  }
+  // Whole-trajectory shift: the increments are untouched.
+  EXPECT_NEAR(positions[1][0] - positions[0][0], 0.6, 1e-9);
+  EXPECT_NEAR(positions[3][0] - positions[2][0], 0.6, 1e-9);
+}
+
+TEST(ContinuousJoints, AdjacentWholeTurnStepIsRejectedWithTheJointAndIndex)
+{
+  // A multi-candidate pose solve must never splice two IK branches into one
+  // trajectory: 0.1 -> 6.38 is a whole-turn jump on one continuous joint.
+  std::vector<std::string> names = {"base_yaw_joint", "arm_1"};
+  std::vector<std::vector<double>> positions = {
+    {0.100, 0.0}, {0.200, 0.0}, {6.383, 0.0}};
+  const auto check = check_trajectory_continuity(
+    names, positions, {"base_yaw_joint"});
+  EXPECT_FALSE(check.ok);
+  EXPECT_NE(check.error.find("base_yaw_joint"), std::string::npos);
+  EXPECT_NE(check.error.find("step 1->2"), std::string::npos);
+  EXPECT_NE(check.error.find("6.183"), std::string::npos);
+}
+
+TEST(ContinuousJoints, AdjacentStepsBelowPiAreAccepted)
+{
+  // A genuine fast wrist move is legal as long as no SINGLE sample jumps a
+  // full turn; rejecting this would weaken the planner for no safety gain.
+  std::vector<std::string> names = {"base_yaw_joint"};
+  std::vector<std::vector<double>> positions = {
+    {3.00}, {3.60}, {4.20}, {4.80}};
+  const auto check = check_trajectory_continuity(
+    names, positions, {"base_yaw_joint"});
+  EXPECT_TRUE(check.ok) << check.error;
+}
+
+TEST(ContinuousJoints, BoundedJointRegressionFromMinusTwoThirtyThreeToBranchThreeNinetyFive)
+{
+  // Regression for the observed log:
+  //   "Bounded joint ... requested start -2.330000 ... lifted ... to 3.953..."
+  // The encoder reported the [0.873, 5.411] joint on the -2*pi branch. The
+  // lift must be a whole turn (same physical pose), and a target must follow
+  // by shortest path -- not turn a small move into a whole-turn swing.
+  const double lo = 0.873;
+  const double hi = 5.411;
+  const auto lifted = lift_bounded_joint_into_limits(-2.33, true, -2.0, lo, hi);
+  EXPECT_TRUE(lifted.lifted);
+  EXPECT_NEAR(lifted.shift, kTwoPiContinuous, 1e-12);
+  EXPECT_NEAR(lifted.start, 3.953185307179586, 1e-12);
+  EXPECT_GE(lifted.start, lo);
+  EXPECT_LE(lifted.start, hi);
+  // The requested target -2.0 is physically 4.283 (= -2.0 + 2*pi); from the
+  // lifted start 3.953 that is the +0.33 rad step the caller asked for, NOT a
+  // 6.28 rad swing from the wrapped reading.
+  EXPECT_NEAR(lifted.target, 4.283185307179586, 1e-12);
+  EXPECT_NEAR(lifted.target - lifted.start, 0.33, 1e-12);
+
+  // A joint already inside its limits is left byte-for-byte untouched.
+  const auto inside = lift_bounded_joint_into_limits(3.95, true, 4.10, lo, hi);
+  EXPECT_FALSE(inside.lifted);
+  EXPECT_DOUBLE_EQ(inside.start, 3.95);
+  EXPECT_DOUBLE_EQ(inside.target, 4.10);
+}
+
+TEST(ContinuousJoints, EndpointDeviationAcceptsASettledGoal)
+{
+  const std::vector<std::string> names = {"base_x_joint", "arm_1"};
+  const std::vector<double> last = {0.500, 1.000};
+  const std::vector<std::string> measured_names = {"base_x_joint", "arm_1"};
+  const std::vector<double> measured = {0.505, 1.004};
+  const auto check = curobo_core::endpoint_deviation(
+    names, last, measured_names, measured, {}, 0.05);
+  EXPECT_TRUE(check.ok);
+}
+
+TEST(ContinuousJoints, EndpointDeviationRejectsAMismatchedBase)
+{
+  // The reported failure: the base controller gives up ~0.1 m short while the
+  // arm reports success. Continuing would put the arm at a pose the plan never
+  // validated, so execution must fail closed.
+  const std::vector<std::string> names = {"base_x_joint", "base_y_joint", "arm_1"};
+  const std::vector<double> last = {1.000, 0.000, 0.500};
+  const std::vector<std::string> measured_names = {"base_x_joint", "base_y_joint", "arm_1"};
+  const std::vector<double> measured = {0.900, 0.020, 0.502};
+  const auto check = curobo_core::endpoint_deviation(
+    names, last, measured_names, measured, {}, 0.05);
+  EXPECT_FALSE(check.ok);
+  EXPECT_EQ(check.joint, "base_x_joint");
+  EXPECT_NEAR(check.error, 0.1, 1e-9);
+}
+
+TEST(ContinuousJoints, EndpointDeviationWrapsContinuousJoints)
+{
+  // A continuous joint reported on the other side of the seam is the same pose.
+  const std::vector<std::string> names = {"arm/joint_7"};
+  const std::vector<double> last = {3.14};
+  const std::vector<std::string> measured_names = {"arm/joint_7"};
+  const std::vector<double> measured = {-3.14};
+  const auto check = curobo_core::endpoint_deviation(
+    names, last, measured_names, measured, {"arm/joint_7"}, 0.05);
+  EXPECT_TRUE(check.ok);
+}
+
+TEST(ContinuousJoints, EndpointDeviationSkipsUnmeasuredJoints)
+{
+  const std::vector<std::string> names = {"base_x_joint", "not_tracked"};
+  const std::vector<double> last = {1.0, 0.0};
+  const std::vector<std::string> measured_names = {"base_x_joint"};
+  const std::vector<double> measured = {1.0};
+  const auto check = curobo_core::endpoint_deviation(
+    names, last, measured_names, measured, {}, 0.05);
+  EXPECT_TRUE(check.ok);
 }
 
 TEST(PlannerFactory, CatalogAndCreation)

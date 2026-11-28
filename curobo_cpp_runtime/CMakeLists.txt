@@ -31,6 +31,15 @@ set_target_properties(curobo_cpp_selection PROPERTIES
   POSITION_INDEPENDENT_CODE ON
 )
 
+# Host-only mapper policy header (block-grid translation, wall-clock decay).
+# It lives with the native mapper sources and is installed under
+# /opt/curobo/native/include in the deployment image.
+set(CUROBO_MAPPER_INCLUDE_DIR "${CUROBO_CPP_ROOT}/include")
+if(NOT EXISTS "${CUROBO_MAPPER_INCLUDE_DIR}/curobo_mapper_runtime/mapper_policy.h")
+  set(CUROBO_MAPPER_INCLUDE_DIR
+      "${CMAKE_CURRENT_SOURCE_DIR}/../curobo/curobo/cpp_runtime/mapper/include")
+endif()
+
 if(NOT CUROBO_CPP_SELECTION_ONLY)
   find_package(rclcpp REQUIRED)
   find_package(rclcpp_action REQUIRED)
@@ -249,9 +258,17 @@ if(BUILD_TESTING)
   ament_add_gtest(test_artifact_selection test/test_artifact_selection.cpp)
   target_link_libraries(test_artifact_selection curobo_cpp_selection)
 
+  # Host-only: no CUDA, artifact or robot required.
+  ament_add_gtest(test_mapper_policy test/test_mapper_policy.cpp)
+  target_include_directories(test_mapper_policy PRIVATE ${CUROBO_MAPPER_INCLUDE_DIR})
+
   if(NOT CUROBO_CPP_SELECTION_ONLY)
     ament_add_gtest(test_cpp_bridge_contract test/test_cpp_bridge_contract.cpp)
     target_link_libraries(test_cpp_bridge_contract curobo_cpp_runtime)
+
+    # Opt-in (GTEST_SKIP without an artifact): GPU + artifact + robot.
+    ament_add_gtest(test_native_mapper_bridge test/test_native_mapper_bridge.cpp)
+    target_link_libraries(test_native_mapper_bridge curobo_cpp_runtime)
   endif()
 endif()
 

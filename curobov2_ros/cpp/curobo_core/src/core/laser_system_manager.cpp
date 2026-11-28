@@ -78,14 +78,14 @@ void LaserSystemManager::configure()
         lidar_image_height_, lidar_image_width_, cfg.range_min_m, cfg.range_max_m,
         cfg.elevation_min_rad, cfg.elevation_max_rad);
       laser_context_->add_laser(cfg.name, cfg.frame_rate_hz);
-      (void)strategy;
+      strategies_.push_back(strategy);
     } else if (cfg.laser_type == "pointcloud") {
       auto strategy = std::make_shared<PointCloudLaserStrategy>(
         node_, cfg.name, cfg.topic, cfg.frame_id, cfg.extrinsics, laser_context_.get(),
         lidar_image_height_, lidar_image_width_, cfg.range_min_m, cfg.range_max_m,
         cfg.elevation_min_rad, cfg.elevation_max_rad);
       laser_context_->add_laser(cfg.name, cfg.frame_rate_hz);
-      (void)strategy;
+      strategies_.push_back(strategy);
     } else {
       RCLCPP_ERROR(
         node_->get_logger(),

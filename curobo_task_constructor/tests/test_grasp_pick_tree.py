@@ -346,9 +346,14 @@ def test_attach_happens_after_the_descent_and_before_the_close():
     assert names.index("descend_0") < names.index("attach_0")
     assert names.index("attach_0") < names.index("close_0")
     assert names.index("close_0") < names.index("retreat_0")
+    descend = next(l for l in _chain(ex) if l.stage.name == "descend_0")
+    grasp = [float(p) for p in descend.end.joint_state.position]
     assert ex.execute(ex.best())
-    # The pick task attaches and stops there.
+    # The pick task attaches and stops there, fitted at the DESCEND END — not
+    # at whatever /joint_states says at execute time.
     assert [kind for kind, _ in robot.world_ops] == ["attach"]
+    assert robot.attach_states, "the executor attach carried no fit state"
+    assert robot.attach_states[-1] == pytest.approx(grasp)
 
 
 def test_planning_attaches_the_grasped_object_for_the_legs_after_the_grasp():

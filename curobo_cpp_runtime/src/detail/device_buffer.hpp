@@ -26,6 +26,10 @@ public:
   void upload(
     const void * source, std::size_t bytes,
     cudaMemcpyKind kind = cudaMemcpyHostToDevice);
+  // Copy into an existing allocation at `offset` bytes. Does not grow it.
+  void upload_at(
+    std::size_t offset, const void * source, std::size_t bytes,
+    cudaMemcpyKind kind = cudaMemcpyHostToDevice);
 
   template<typename T>
   void upload(const std::vector<T> & values)
