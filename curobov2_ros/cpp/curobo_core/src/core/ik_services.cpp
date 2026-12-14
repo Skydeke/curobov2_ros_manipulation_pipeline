@@ -258,23 +258,35 @@ bool IKServices::solve(
     // barrier here: blocking on the lane while holding a read hold deadlocks
     // against a capture (writer) that is waiting for readers to drain.
     const auto pose_tensor = poses_to_tensor(poses);
-    // Seed every solve from the measured cspace. The planar base is part of
-    // Marvin's IK cspace; without this the solver starts from the model
+    // Seed a SINGLE-problem solve from the measured cspace. The planar base is
+    // part of Marvin's IK cspace; without this the solver starts from the model
     // default (base at 0) and is free to move the base to reach the goal, so an
     // interactive goal preview lands on a robot pose the real base can never
     // take. The seed is one row per IK problem; a multi-tool goal is ONE
     // problem, so it gets exactly one row.
+    //
+    // A /ik_batch request is NOT one problem seen from several angles: it is N
+    // INDEPENDENT Cartesian goals. Seeding every row from the same measured
+    // pose hands the solver the identical config N times, and the bridge
+    // broadcasts one seed per problem over the solver's whole seed fan
+    // (num_ik_seeds). That collapses the multi-start LM search into a single
+    // basin per goal: goals that are collision-free and reachable still fail to
+    // converge, purely because the batch was started from the current pose.
+    // Measured on the 500-goal Franka collision-free set: 158/500 through
+    // /ik_batch with the measured-pose seed vs 500/500 for the same goals
+    // solved natively (which seeds from the solver's own artifact seeds).
+    // Batches therefore keep the solver's own diverse seeds; only a
+    // single-problem request (interactive /ik preview or one multi-tool goal)
+    // is anchored to the measured pose.
+    const std::int64_t seed_rows = tool_frames.empty() ?
+      static_cast<std::int64_t>(poses.size()) : 1;
     curobo_runtime::TensorF32 seed;
-    if (current_pose_provider_) {
+    if (current_pose_provider_ && seed_rows == 1) {
       const auto q = current_pose_provider_();
       if (!q.empty()) {
-        const std::int64_t rows = tool_frames.empty() ?
-          static_cast<std::int64_t>(poses.size()) : 1;
-        seed.shape = {rows, static_cast<std::int64_t>(q.size())};
-        seed.data.reserve(static_cast<std::size_t>(rows) * q.size());
-        for (std::int64_t row = 0; row < rows; ++row) {
-          seed.data.insert(seed.data.end(), q.begin(), q.end());
-        }
+        seed.shape = {1, static_cast<std::int64_t>(q.size())};
+        seed.data.reserve(q.size());
+        seed.data.insert(seed.data.end(), q.begin(), q.end());
       }
     }
     const bool have_seed = !seed.data.empty() &&
