@@ -172,6 +172,25 @@ def robot_model_build(handle: int, cfg_json: str) -> None:
         kinematics = _robot_kinematics_block(data)
 
         changed = False
+        # An explicit urdf_path/asset_root_path parameter (the launch's
+        # `urdf_path` arg, forwarded by the C++ node) wins over whatever the
+        # YAML carries. The YAML value is normally a cuRobo *content-assets*
+        # relative path (urdf/franka/franka_panda.urdf); if the deployed image
+        # ships an empty curobo/content/assets tree, cuRobo resolves it to a
+        # non-existent file and the whole model build aborts. Only override
+        # with an existing file so a stale parameter cannot break a config
+        # that resolves correctly on its own.
+        for key in ("urdf_path", "asset_root_path"):
+            provided = cfg.get(key) or ""
+            if not provided:
+                continue
+            provided = _resolve_uri(provided, base)
+            if key == "urdf_path" and not os.path.isfile(provided):
+                continue
+            if key == "asset_root_path" and not os.path.isdir(provided):
+                continue
+            kinematics[key] = provided
+            changed = True
         for key in ("urdf_path", "asset_root_path"):
             original = kinematics.get(key)
             if not original:

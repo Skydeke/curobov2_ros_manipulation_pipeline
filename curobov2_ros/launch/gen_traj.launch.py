@@ -267,6 +267,12 @@ def launch_setup(context, *args, **kwargs):
             parameters=[{
                 'robot': robot_name,
                 'robot_config_file': LaunchConfiguration('robot_config_file'),
+                # The URDF the launch resolved (explicit arg, or the config's
+                # yml-relative path). The C++ planner forwards this to the
+                # runtime's robot_model_build; without it the Python bridge
+                # falls back to the config's relative urdf_path, which cuRobo
+                # resolves under its (possibly empty) content/assets tree.
+                'urdf_path': urdf_path_resolved,
                 # Native C++ runtime selection. The Python executable ignores
                 # these overrides; curobo_trajectory_planner_cpp reads them in
                 # its pre-node resolver (see curobo_cpp_runtime/README.md).
