@@ -279,20 +279,23 @@ def warmup_mapper(handle: int, iterations: int = 2) -> None:
     # depth wakeup exists to avoid. A synthetic planar scan loads them now.
     # The batch must be EXACTLY `lidar_num_sensors`: the integrator rejects any
     # other leading dimension ("Expected lidar_num_sensors=N, got batch dim M").
-    n = max(1, int(cfg.get("lidar_num_sensors", 1) or 1))
-    lidar_h = int(cfg.get("lidar_image_height") or 1)
-    lidar_w = int(cfg.get("lidar_image_width") or 720)
-    range_image = np.full((n, lidar_h, lidar_w), 2.0, dtype="float32")
-    poses = np.tile(
-        np.array([[0.3, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0]], dtype="float32"), (n, 1))
-    valid = np.tile(np.array([[0.1, 10.0]], dtype="float32"), (n, 1))
-    elevation = np.tile(np.array([[0.0, 0.0]], dtype="float32"), (n, 1))
-    try:
-        lidar_integrate(handle, range_image, poses, valid, elevation)
-    except Exception as exc:
-        raise RuntimeError(
-            f"mapper lidar warmup failed ({exc!r}); refusing to build an image "
-            "that would compile the laser kernels on the fly") from exc
+    # With the default 0 (no laser topics) there is no lidar kernel to warm and
+    # a synthetic one-lane scan would be rejected.
+    n = int(cfg.get("lidar_num_sensors", 0) or 0)
+    if n > 0:
+        lidar_h = int(cfg.get("lidar_image_height") or 1)
+        lidar_w = int(cfg.get("lidar_image_width") or 720)
+        range_image = np.full((n, lidar_h, lidar_w), 2.0, dtype="float32")
+        poses = np.tile(
+            np.array([[0.3, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0]], dtype="float32"), (n, 1))
+        valid = np.tile(np.array([[0.1, 10.0]], dtype="float32"), (n, 1))
+        elevation = np.tile(np.array([[0.0, 0.0]], dtype="float32"), (n, 1))
+        try:
+            lidar_integrate(handle, range_image, poses, valid, elevation)
+        except Exception as exc:
+            raise RuntimeError(
+                f"mapper lidar warmup failed ({exc!r}); refusing to build an image "
+                "that would compile the laser kernels on the fly") from exc
     try:
         clear_voxel_map(handle)
         esdf_refresh(handle)

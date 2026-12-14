@@ -177,12 +177,20 @@ def rrt_planner_options(cfg: dict) -> dict:
     if nodes <= 0 and iterations > 0:
         # Older wire configs do not forward the artifact's capacity; size the
         # tree for the iteration budget instead of letting cuRobo's small
-        # default reject the configuration.
-        nodes = max(20000, 2 + 4 * iterations * 24)
+        # default reject the configuration. 20480 is the exported/native
+        # capacity (see warmup.py) and is already a multiple of every allowed
+        # tree-kernel block_dim.
+        nodes = max(20480, 2 + 4 * iterations * 24)
     if nodes > 0:
         # The artifact exports a fixed tree capacity; the RRT constructor
         # rejects an iteration budget that could overflow it. Forward the same
         # capacity the native planner uses instead of cuRobo's small default.
+        # BiRRT's tree kernels additionally require the capacity to be a
+        # multiple of the generated block_dim (a power of two <= 256), and
+        # reject e.g. 20000 with "batched max_nodes_per_tree must be a multiple
+        # of the generated block_dim". 256 is the upper bound, so aligning to
+        # it is valid for every specialization.
+        nodes = -(-nodes // 256) * 256
         options["max_nodes_per_tree"] = nodes
     explicit = cfg.get("rrt_planner_config")
     if isinstance(explicit, dict):
